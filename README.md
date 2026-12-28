@@ -1,3 +1,5 @@
+<img src="assets/nfc-switch-icon.png" alt="NFC record player" width="96" height="96">
+
 # Laptop NFC Switch
 
 Turn a laptop’s NFC radio on or off, hear a chime when a tag is detected, and inspect public card data. The app runs locally in a Tkinter window. Closing it stops monitoring and leaves the radio switch at your chosen setting.
