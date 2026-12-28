@@ -39,7 +39,7 @@ Windows may require **Run as administrator** to enable or disable the NFC device
 
 ## Tag alerts
 
-While the app is open and NFC is on, Linux monitors `nfc0`, re-arms polling after each detection, and plays the bundled chime once per continuous tag presence—not repeatedly while a tag is held in range. It treats 2 seconds without another detection as tag removal, so the next presentation can chime again. Found/lost messages and their timestamps automatically clear back to **Listening** after 3 seconds.
+While the app is open and NFC is on, Linux monitors `nfc0`, re-arms polling after each detection, and plays the bundled chime once per continuous tag presence—not repeatedly while a tag is held in range. It treats 2 seconds without another detection as tag removal, so the next presentation can chime again. After 3 seconds, the found timestamp clears; if the tag is still in range, the UI says **Waiting for removal** rather than implying it is ready. Once removal is detected, it returns to **Listening**.
 
 The monitor receives NFC discovery metadata from the kernel and uses only the device/target indices and protocol needed to manage presence. It does not send APDUs, read card files or application payload, or save/display a UID. The kernel's raw discovery response may include other target attributes, which the app discards. Closing the app or switching NFC off stops monitoring.
 

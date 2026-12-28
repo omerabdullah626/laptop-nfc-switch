@@ -12,7 +12,7 @@ import tkinter as tk
 from tkinter import font as tkfont
 
 from nfc_backend import get_status, set_enabled
-from nfc_monitor import NfcTagMonitor, PkexecTagMonitor
+from nfc_monitor import NfcTagMonitor, PkexecTagMonitor, PRESENCE_QUIET_SECONDS
 
 ASSETS_DIR = Path(__file__).resolve().parent / "assets"
 APP_ICON_PNG = ASSETS_DIR / "nfc-switch-icon.png"
@@ -1143,16 +1143,22 @@ class NfcSettingsApp(tk.Tk):
         self._cancel_tag_status_reset()
         if should_play_chime(event, self._status["enabled"]):
             self._play_tag_chime()
-        self._tag_state = event
+        if event == "lost":
+            self._tag_state = "watching"
+            self._tag_time = None
+            self._render_tag_status()
+            return
+
+        self._tag_state = "found"
         self._tag_time = datetime.now().strftime("%H:%M:%S")
         token = self._tag_reset_token
 
         def reset_status():
             if (self._closing or token != self._tag_reset_token
-                    or self._tag_state != event):
+                    or self._tag_state != "found"):
                 return
             self._tag_reset_job = None
-            self._tag_state = "watching"
+            self._tag_state = "present"
             self._tag_time = None
             self._render_tag_status()
 
@@ -1211,6 +1217,19 @@ class NfcSettingsApp(tk.Tk):
             )
             self._set_tag_banner_palette(
                 THEME["ok_bg"], THEME["ok_border"], THEME["ok"], THEME["ok"], "found"
+            )
+        elif self._tag_state == "present":
+            self._tag_row_icon.set_color(THEME["warn"])
+            self._tag_monitor_value.configure(text="Waiting for removal", fg=THEME["warn"])
+            self._tag_status_title.configure(text="Tag still in range")
+            self._tag_status_message.configure(
+                text=(
+                    "Lift the tag and keep it away for "
+                    f"{PRESENCE_QUIET_SECONDS:g} seconds to arm the next tap."
+                )
+            )
+            self._set_tag_banner_palette(
+                THEME["warn_bg"], THEME["warn_border"], THEME["warn"], THEME["warn"], "present"
             )
         elif self._tag_state == "lost":
             stamp = f" ({self._tag_time})" if self._tag_time else ""
