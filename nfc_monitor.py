@@ -1,14 +1,19 @@
 """Opt-in Linux NFC presence notifications. Callbacks run on the worker thread."""
 
 import ctypes
+import json
 import os
 import re
+import select
 import socket
 import struct
+import subprocess
+import sys
 import threading
 import time
 from collections import deque
 from contextlib import closing
+from pathlib import Path
 
 
 # linux/{netlink,genetlink,nfc}.h. Wire integers are native endian.
@@ -297,3 +302,95 @@ class NfcTagMonitor:
         except Exception as exc:
             if self._error is not None:
                 self._error(f"NFC monitor: {exc}")
+
+
+# A closed protocol shared by the writer and reader. No free-form fields.
+_LINES = {event: json.dumps({"event": event}) + "\n"
+          for event in ("found", "lost", "error")}
+_EVENTS = {line.encode("ascii"): event for event, line in _LINES.items()}
+
+
+def run_helper():
+    """Only monitor nfc0. Any stdin activity, including parent EOF, means stop."""
+    def send(event, _info=None):
+        print(_LINES[event], end="", flush=True)
+
+    if select.select([sys.stdin], [], [], 0)[0]:
+        return  # The app stopped while the authorization dialog was open.
+    monitor = NfcTagMonitor(send, lambda _message: send("error"))
+    try:
+        monitor.start()
+        while monitor.running:
+            if select.select([sys.stdin], [], [], 0.1)[0]:
+                break
+    finally:
+        monitor.stop()
+
+
+class PkexecTagMonitor:
+    """One graphical authorization per Linux monitoring session."""
+
+    def __init__(self, on_event, on_error, device_name="nfc0"):
+        if device_name != "nfc0":
+            raise ValueError("The polling helper only supports nfc0.")
+        self._emit = on_event
+        self._error = on_error
+        self._stopped = threading.Event()
+        self._thread = None
+        self._process = None
+
+    def start(self):
+        if self._thread is not None:
+            return
+        command = ["/usr/bin/pkexec", "--disable-internal-agent", "/usr/bin/python3",
+                   "-I", "-S", str(Path(__file__).resolve()), "--monitor"]
+        try:
+            self._process = subprocess.Popen(
+                command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL)
+        except OSError:
+            self._error("Cannot launch NFC monitor. Check that pkexec is installed.")
+            return
+        self._thread = threading.Thread(target=self._read, name="NFC helper", daemon=True)
+        self._thread.start()
+
+    def stop(self):
+        self._stopped.set()
+        if self._process is not None:
+            self._process.stdin.close()
+        if self._thread is not None and self._thread is not threading.current_thread():
+            # Polkit may still be awaiting a decision. Leave the reader to reap it.
+            self._thread.join(timeout=0.5)
+
+    def _read(self):
+        process = self._process
+        message = None
+        try:
+            while not self._stopped.is_set():
+                line = process.stdout.readline(128)
+                if not line or self._stopped.is_set():
+                    break
+                event = _EVENTS.get(line)
+                if event not in ("found", "lost"):
+                    message = "NFC tag monitoring failed. Check the reader and click Refresh."
+                    break
+                self._emit(event, {})
+        except OSError:
+            message = "Lost connection to the NFC monitor."
+        finally:
+            process.stdin.close()
+            process.stdout.close()
+            status = process.wait()
+        if not self._stopped.is_set():
+            if message is None:
+                message = {
+                    126: "NFC monitor authorization cancelled. Click Refresh to retry.",
+                    127: "NFC monitor authorization failed. Check your graphical polkit agent.",
+                }.get(status, "NFC monitor stopped unexpectedly. Click Refresh to retry.")
+            self._error(message)
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] != ["--monitor"]:
+        sys.exit(2)
+    run_helper()

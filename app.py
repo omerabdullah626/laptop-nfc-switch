@@ -12,7 +12,7 @@ import tkinter as tk
 from tkinter import font as tkfont
 
 from nfc_backend import get_status, set_enabled
-from nfc_monitor import NfcTagMonitor
+from nfc_monitor import NfcTagMonitor, PkexecTagMonitor
 
 ASSETS_DIR = Path(__file__).resolve().parent / "assets"
 APP_ICON_PNG = ASSETS_DIR / "nfc-switch-icon.png"
@@ -1085,7 +1085,8 @@ class NfcSettingsApp(tk.Tk):
             )
 
         try:
-            monitor = NfcTagMonitor(
+            monitor_type = PkexecTagMonitor if self._system == "Linux" else NfcTagMonitor
+            monitor = monitor_type(
                 on_event, on_error=on_error, device_name=self._monitor_device
             )
             monitor.start()

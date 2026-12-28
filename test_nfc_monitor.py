@@ -3,14 +3,19 @@
 import ctypes
 import errno
 import gc
+import io
+import os
 import queue
 import socket
 import struct
+import subprocess
 import threading
 import unittest
 import weakref
+from pathlib import Path
 from unittest.mock import patch
 
+import nfc_monitor
 from nfc_monitor import NfcTagMonitor
 
 
@@ -376,3 +381,85 @@ class MonitorTests(unittest.TestCase):
         self.addCleanup(monitor.stop)
         monitor.start()
         self.assertIn("unsupported", reported.get(timeout=1))
+
+
+class HelperTests(unittest.TestCase):
+    @patch("nfc_monitor.NfcTagMonitor")
+    def test_helper_only_emits_presence_and_sanitized_error(self, monitor):
+        def start():
+            event, error = monitor.call_args.args
+            event("found", {"uid": "secret"})
+            event("lost", {"data": "secret"})
+            error("secret")
+
+        monitor.return_value.start.side_effect = start
+        monitor.return_value.running = False
+        with patch("select.select", return_value=([], [], [])), patch("sys.stdout", io.StringIO()) as out:
+            nfc_monitor.run_helper()
+        self.assertEqual(out.getvalue().splitlines(),
+                         ['{"event": "found"}', '{"event": "lost"}', '{"event": "error"}'])
+        monitor.return_value.stop.assert_called_once()
+
+    @patch("nfc_monitor.NfcTagMonitor")
+    def test_control_pipe_closed_before_or_after_auth(self, monitor):
+        eof = ([object()], [], [])
+        with patch("select.select", return_value=eof):
+            nfc_monitor.run_helper()
+        monitor.return_value.start.assert_not_called()
+        with patch("select.select", side_effect=[([], [], []), eof]):
+            nfc_monitor.run_helper()
+        monitor.return_value.start.assert_called_once()
+        monitor.return_value.stop.assert_called_once()
+
+    def setUp(self):
+        self.launch = self.enterContext(patch("subprocess.Popen"))
+        self.proc = self.launch.return_value
+        self.proc.stdin = io.BytesIO()
+        self.proc.stdout = io.BytesIO()
+        self.proc.wait.return_value = 127
+        self.events = []
+        self.errors = queue.Queue()
+        self.monitor = nfc_monitor.PkexecTagMonitor(
+            lambda event, info: self.events.append((event, info)), self.errors.put)
+        self.addCleanup(self.monitor.stop)
+
+    def test_stream_and_command(self):
+        self.proc.stdout = io.BytesIO(b'{"event": "found"}\n{"event": "lost"}\n{"event": "error"}\n')
+        self.monitor.start()
+        self.assertIn("monitor", self.errors.get(timeout=1).lower())
+        self.monitor.stop()
+        self.assertEqual(self.events, [("found", {}), ("lost", {})])
+        self.launch.assert_called_once_with(
+            ["/usr/bin/pkexec", "--disable-internal-agent", "/usr/bin/python3",
+             "-I", "-S", str(Path(nfc_monitor.__file__).resolve()), "--monitor"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        self.proc.wait.assert_called_once()
+
+    def test_missing_pkexec(self):
+        self.launch.side_effect = FileNotFoundError("secret")
+        self.monitor.start()
+        message = self.errors.get(timeout=1)
+        self.assertIn("pkexec", message)
+        self.assertNotIn("secret", message)
+
+    def test_cancelled_auth(self):
+        self.proc.wait.return_value = 126
+        self.monitor.start()
+        self.assertIn("cancel", self.errors.get(timeout=1).lower())
+
+    def test_invalid_output_is_private(self):
+        self.proc.stdout = io.BytesIO(b'{"event":"found","uid":"secret"}\n')
+        self.monitor.start()
+        self.assertNotIn("secret", self.errors.get(timeout=1))
+        self.assertEqual(self.events, [])
+
+    def test_stop_closes_pipe_and_reaps_without_error(self):
+        reader, writer = os.pipe()
+        self.proc.stdout = os.fdopen(reader, "rb")
+        self.proc.stdin = os.fdopen(writer, "wb")
+        self.monitor.start()
+        self.monitor.stop()
+        self.assertTrue(self.proc.stdin.closed)
+        self.assertTrue(self.proc.stdout.closed)
+        self.proc.wait.assert_called_once()
+        self.assertTrue(self.errors.empty())

@@ -14,7 +14,11 @@ python3 app.py
 
 On this laptop, you can also double-click the **Laptop NFC Switch** icon on the desktop, or search for **Laptop NFC Switch** in the Applications menu.
 
-Reading status normally does not need elevation. Changing the radio state requires permission to run `rfkill block`/`rfkill unblock` for the NFC device. If the app reports permission denied, grant your account narrowly scoped access to `/dev/rfkill` according to your distribution's policy. Linux tag polling can additionally require `CAP_NET_ADMIN`; the app will show a hint if the kernel rejects it. Avoid granting broad capabilities to a shared Python interpreter.
+Reading status normally does not need elevation. Changing the radio state requires permission to run `rfkill block`/`rfkill unblock` for the NFC device. If the app reports permission denied, grant your account narrowly scoped access to `/dev/rfkill` according to your distribution's policy.
+
+Linux tag polling can additionally require `CAP_NET_ADMIN`. With NFC on, the desktop app uses `pkexec` and your desktop’s graphical polkit agent to request administrator authorization for the `nfc0` monitor. The window runs as your normal user. No terminal, permanent policy change, or Python file capabilities are needed. If you cancel, click **Refresh** to retry. If you close the app during authorization, the dialog may remain open. Dismiss it to cancel.
+
+Only approve a prompt you expect from a trusted copy of the app. The helper runs `/usr/bin/python3 -I -S` on the local `nfc_monitor.py` as root. Python isolation does not protect against changes to that file or its containing directory. The helper sends only `found`, `lost`, or `error` JSON events to the app.
 
 ### Windows 11
 

@@ -1,11 +1,27 @@
 """Pure UI-notification policy tests; no Tk window or NFC hardware is used."""
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import app
 
 
 class NotificationPolicyTests(unittest.TestCase):
+    def test_only_linux_uses_pkexec_and_queues_events(self):
+        for system in ("Linux", "Windows"):
+            ui = Mock(_system=system, _closing=False, _monitor=None,
+                      _monitor_failed=False, _monitor_id=0, _monitor_device="nfc0")
+            with patch("app.PkexecTagMonitor") as elevated, patch("app.NfcTagMonitor") as direct:
+                app.NfcSettingsApp._start_tag_monitor(ui)
+                selected, unused = (elevated, direct) if system == "Linux" else (direct, elevated)
+                selected.return_value.start.assert_called_once()
+                unused.assert_not_called()
+                selected.call_args.args[0]("found", {"uid": "secret"})
+                ui._queue.put.assert_called_with(("monitor_event", 1, "found"))
+                selected.call_args.kwargs["on_error"]("cancelled")
+                ui._queue.put.assert_called_with(("monitor_error", 1, "cancelled"))
+                app.NfcSettingsApp._stop_tag_monitor(ui)
+                selected.return_value.stop.assert_called_once()
+
     def test_chime_only_for_found_event_while_nfc_is_enabled(self):
         self.assertTrue(app.should_play_chime("found", True))
         self.assertFalse(app.should_play_chime("lost", True))
