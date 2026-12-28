@@ -1,0 +1,299 @@
+"""Opt-in Linux NFC presence notifications. Callbacks run on the worker thread."""
+
+import ctypes
+import os
+import re
+import socket
+import struct
+import threading
+import time
+from collections import deque
+from contextlib import closing
+
+
+# linux/{netlink,genetlink,nfc}.h. Wire integers are native endian.
+NETLINK_GENERIC, SOL_NETLINK, NETLINK_ADD_MEMBERSHIP = 16, 270, 1
+NLMSG_ERROR, NLMSG_DONE = 2, 3
+NLM_F_REQUEST, NLM_F_ACK, NLM_F_DUMP, NLM_F_DUMP_INTR = 1, 4, 0x300, 0x10
+GENL_ID_CTRL, CTRL_CMD_NEWFAMILY, CTRL_CMD_GETFAMILY = 16, 1, 3
+FAMILY_ID, FAMILY_NAME, MCAST_GROUPS = 1, 2, 7
+GROUP_NAME, GROUP_ID = 1, 2
+GET_DEVICE, START_POLL, GET_TARGET = 1, 6, 8
+TARGETS_FOUND, TARGET_LOST = 9, 12
+DEVICE_INDEX, DEVICE_NAME, PROTOCOLS, TARGET_INDEX = 1, 2, 3, 4
+AF_NFC = getattr(socket, "AF_NFC", 39)
+NFC_SOCKPROTO_RAW = 0
+NFC_PROTOCOL_MASK = 0xfe  # Linux NFC protocol numbers 1 through 7
+_HEADER = struct.Struct("=IHHII")
+_ATTR = struct.Struct("=HH")
+
+
+def _attr(kind, value):
+    return _ATTR.pack(4 + len(value), kind) + value + bytes(-len(value) % 4)
+
+
+def _records(data, header):
+    """Walk aligned messages or attributes without decoding unused values."""
+    data = memoryview(data)
+    while data:
+        if len(data) < header.size:
+            raise ValueError("Truncated netlink header")
+        length, *fields = header.unpack_from(data)
+        if not header.size <= length <= len(data):
+            raise ValueError("Invalid netlink record length")
+        yield (*fields, data[header.size:length])
+        data = data[(length + 3) & ~3:]
+
+
+def _attrs(data, *wanted):
+    result = {}
+    for kind, value in _records(data, _ATTR):
+        kind &= 0x3fff  # strip NLA flags, including NLA_F_NESTED
+        if kind in wanted:
+            if kind in result:
+                raise ValueError("Duplicate netlink attribute")
+            result[kind] = value
+    return result
+
+
+def _number(attrs, kind, fmt="=I"):
+    value = attrs.get(kind)
+    if value is None or len(value) != struct.calcsize(fmt):
+        raise ValueError("Missing or invalid numeric netlink attribute")
+    return struct.unpack(fmt, value)[0]
+
+
+def _generic(data):
+    if len(data) < 4:
+        raise ValueError("Truncated generic netlink header")
+    return data[0], data[4:]
+
+
+def _connect_target(sock, device, target, protocol):
+    # Python sockets lack a sockaddr_nfc address converter. Linux lays out
+    # the family followed by two padding bytes and three native u32 fields.
+    address = struct.pack("=H2xIII", AF_NFC, device, target, protocol)
+    address_buffer = ctypes.create_string_buffer(address)
+    connect = ctypes.CDLL(None, use_errno=True).connect
+    connect.argtypes = (ctypes.c_int, ctypes.c_void_p, ctypes.c_uint)
+    connect.restype = ctypes.c_int
+    if connect(sock.fileno(), ctypes.byref(address_buffer), len(address)) < 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error))
+
+
+def _check_status(data):
+    if len(data) < 4:
+        raise ValueError("Truncated netlink status")
+    status = struct.unpack_from("=i", data)[0]
+    if status < 0:
+        raise OSError(-status, os.strerror(-status))
+    if status:
+        raise ValueError("Invalid netlink status")
+
+
+class _Stopped(Exception):
+    """A request was cancelled by the monitor's owner."""
+
+
+class _Netlink:
+    def __init__(self, sock, stopped):
+        self.stopped = stopped
+        self.sock = sock
+        self.seq = 0
+        self.pending = deque()
+        self.events = deque()
+        self.family = None
+
+    def receive(self):
+        if not self.pending:
+            try:
+                data, sender = self.sock.recvfrom(65536)
+            except socket.timeout:
+                return None
+            if sender[0] != 0:
+                return None
+            self.pending.extend(_records(data, _HEADER))
+        if not self.pending:
+            return None
+        family, flags, seq, pid, body = self.pending.popleft()
+        if seq == 0 and family == self.family:
+            cmd, attrs = _generic(body)
+            if cmd == TARGETS_FOUND:
+                index = _number(_attrs(attrs, DEVICE_INDEX), DEVICE_INDEX)
+                self.events.append((cmd, index, None))
+            elif cmd == TARGET_LOST:
+                fields = _attrs(attrs, DEVICE_NAME, TARGET_INDEX)
+                if DEVICE_NAME in fields and TARGET_INDEX in fields:
+                    self.events.append((cmd, bytes(fields[DEVICE_NAME]),
+                                        _number(fields, TARGET_INDEX)))
+        return family, seq, flags, body
+
+    def request(self, family, cmd, attrs, reply=None, *, target_protocols=None):
+        self.seq += 1
+        flags = NLM_F_REQUEST
+        dumping = target_protocols is not None
+        selected = None
+        saw_target = False
+        if dumping:
+            flags |= NLM_F_DUMP
+        elif reply is None:
+            flags |= NLM_F_ACK
+        body = struct.pack("=BBH", cmd, 1, 0) + attrs
+        header = _HEADER.pack(16 + len(body), family, flags, self.seq, 0)
+        self.sock.sendto(header + body, (0, 0))
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            if self.stopped.is_set():
+                raise _Stopped
+            record = self.receive()
+            if record is None or record[1] != self.seq:
+                continue
+            kind, _, flags, data = record
+            if dumping and flags & NLM_F_DUMP_INTR:
+                raise ValueError("Interrupted NFC target dump")
+            if kind == NLMSG_ERROR:
+                _check_status(data)
+                if dumping:
+                    continue
+                if reply is None:
+                    return
+            elif dumping and kind == NLMSG_DONE:
+                if data:
+                    _check_status(data)
+                if selected is None:
+                    if not saw_target:
+                        return None
+                    raise ValueError("No compatible NFC target found")
+                return selected
+            elif kind == family:
+                response, values = _generic(data)
+                if response == reply:
+                    if not dumping:
+                        return values
+                    # Validate the entire dump, keeping only two integers.
+                    fields = _attrs(values, TARGET_INDEX, PROTOCOLS)
+                    target = _number(fields, TARGET_INDEX)
+                    common = _number(fields, PROTOCOLS) & target_protocols & NFC_PROTOCOL_MASK
+                    saw_target = True
+                    if common and selected is None:
+                        protocol = (common & -common).bit_length() - 1
+                        selected = target, protocol
+                    # Attribute views also reference the unused UID bytes.
+                    # Release the datagram before blocking for another part.
+                    del fields, values, data, record
+                    continue
+            raise ValueError("Unexpected netlink response")
+        raise TimeoutError("NFC netlink request timed out")
+
+    def discover(self):
+        data = self.request(GENL_ID_CTRL, CTRL_CMD_GETFAMILY,
+                            _attr(FAMILY_NAME, b"nfc\0"), CTRL_CMD_NEWFAMILY)
+        attrs = _attrs(data, FAMILY_ID, FAMILY_NAME, MCAST_GROUPS)
+        self.family = _number(attrs, FAMILY_ID, "=H")
+        if self.family <= GENL_ID_CTRL or attrs.get(FAMILY_NAME) != b"nfc\0":
+            raise ValueError("Invalid NFC netlink family")
+        for _, group in _records(attrs.get(MCAST_GROUPS, b""), _ATTR):
+            fields = _attrs(group, GROUP_NAME, GROUP_ID)
+            if fields.get(GROUP_NAME) == b"events\0":
+                group_id = _number(fields, GROUP_ID)
+                if group_id:
+                    return group_id
+        raise ValueError("NFC events group unavailable")
+
+    def monitor(self, name, index, emit):
+        group = self.discover()
+        if self.stopped.is_set():
+            return
+        device = _attr(DEVICE_INDEX, struct.pack("=I", index))
+        data = self.request(self.family, GET_DEVICE, device, GET_DEVICE)
+        attrs = _attrs(data, DEVICE_INDEX, DEVICE_NAME, PROTOCOLS)
+        wire_name = name.encode("ascii") + b"\0"
+        if (_number(attrs, DEVICE_INDEX) != index or
+                attrs.get(DEVICE_NAME) != wire_name):
+            raise ValueError("NFC device does not match requested name and index")
+        protocols = _number(attrs, PROTOCOLS)
+        if not protocols:
+            raise ValueError("NFC device has no supported protocols")
+        poll = device + _attr(PROTOCOLS, bytes(attrs[PROTOCOLS]))
+        self.sock.setsockopt(SOL_NETLINK, NETLINK_ADD_MEMBERSHIP, group)
+        # START_POLL ends on discovery. Closing the owning netlink socket
+        # cancels any poll still in progress when the worker exits.
+        while not self.stopped.is_set():
+            self.request(self.family, START_POLL, poll)
+            if not self.wait_event((TARGETS_FOUND, index, None)):
+                return
+            selection = self.request(self.family, GET_TARGET, device, GET_TARGET,
+                                     target_protocols=protocols)
+            if selection is None:  # A tag left between TARGETS_FOUND and GET_TARGET.
+                continue
+            target, protocol = selection
+            if self.stopped.is_set():
+                return
+            with closing(socket.socket(AF_NFC, socket.SOCK_SEQPACKET, NFC_SOCKPROTO_RAW)) as raw:
+                _connect_target(raw, index, target, protocol)
+                if self.stopped.is_set():
+                    return
+                emit("found", {"device_name": name, "device_index": index})
+                if not self.wait_event((TARGET_LOST, wire_name, target)):
+                    return
+            emit("lost", {"device_name": name, "device_index": index})
+
+    def wait_event(self, expected):
+        while not self.stopped.is_set():
+            if not self.events:
+                self.receive()
+            elif self.events.popleft() == expected:
+                return True
+        return False
+
+
+class NfcTagMonitor:
+    """Start and stop a background listener without changing device power."""
+
+    def __init__(self, on_event, on_error=None, device_name="nfc0"):
+        self._emit = on_event
+        self._error = on_error
+        self._name = device_name
+        self._lock = threading.Lock()
+        self._thread = None
+        self._stopped = threading.Event()
+
+    @property
+    def running(self):
+        with self._lock:
+            return self._thread is not None and self._thread.is_alive()
+
+    def start(self):
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            self._stopped.clear()
+            self._thread = threading.Thread(target=self._run, name="NFC monitor", daemon=True)
+            self._thread.start()
+
+    def stop(self):
+        with self._lock:
+            self._stopped.set()
+            thread = self._thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join()
+
+    def _run(self):
+        try:
+            if not hasattr(socket, "AF_NETLINK"):
+                raise RuntimeError("Linux netlink is unavailable")
+            if not re.fullmatch(r"nfc(0|[1-9][0-9]{0,9})", self._name):
+                raise ValueError("Invalid NFC device name")
+            index = int(self._name[3:])
+            if index > 0xffffffff:
+                raise ValueError("Invalid NFC device index")
+            with closing(socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, NETLINK_GENERIC)) as sock:
+                sock.bind((0, 0))
+                sock.settimeout(0.1)
+                _Netlink(sock, self._stopped).monitor(self._name, index, self._emit)
+        except _Stopped:
+            return
+        except Exception as exc:
+            if self._error is not None:
+                self._error(f"NFC monitor: {exc}")

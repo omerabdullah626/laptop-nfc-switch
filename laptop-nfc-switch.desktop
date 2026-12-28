@@ -1,0 +1,11 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Laptop NFC Switch
+Comment=Toggle laptop NFC and listen for tags
+TryExec=/usr/bin/python3
+Exec=/usr/bin/python3 /home/omer-abdullah/laptop-nfc-switch/app.py
+Icon=/home/omer-abdullah/laptop-nfc-switch/assets/nfc-switch-icon.png
+Terminal=false
+StartupNotify=true
+Categories=Utility;
