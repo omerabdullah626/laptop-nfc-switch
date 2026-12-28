@@ -1,6 +1,7 @@
 """Opt-in Linux NFC presence notifications. Callbacks run on the worker thread."""
 
 import ctypes
+import errno
 import hashlib
 import json
 import os
@@ -25,7 +26,7 @@ NLM_F_REQUEST, NLM_F_ACK, NLM_F_DUMP, NLM_F_DUMP_INTR = 1, 4, 0x300, 0x10
 GENL_ID_CTRL, CTRL_CMD_NEWFAMILY, CTRL_CMD_GETFAMILY = 16, 1, 3
 FAMILY_ID, FAMILY_NAME, MCAST_GROUPS = 1, 2, 7
 GROUP_NAME, GROUP_ID = 1, 2
-GET_DEVICE, START_POLL, GET_TARGET = 1, 6, 8
+GET_DEVICE, DEV_UP, DEV_DOWN, START_POLL, STOP_POLL, GET_TARGET = 1, 2, 3, 6, 7, 8
 TARGETS_FOUND, TARGET_LOST = 9, 12
 DEVICE_INDEX, DEVICE_NAME, PROTOCOLS, TARGET_INDEX = 1, 2, 3, 4
 AF_NFC = getattr(socket, "AF_NFC", 39)
@@ -136,7 +137,8 @@ class _Netlink:
                                         _number(fields, TARGET_INDEX)))
         return family, seq, flags, body
 
-    def request(self, family, cmd, attrs, reply=None, *, target_protocols=None):
+    def request(self, family, cmd, attrs, reply=None, *, target_protocols=None,
+                allow_stopped=False):
         self.seq += 1
         flags = NLM_F_REQUEST
         dumping = target_protocols is not None
@@ -151,7 +153,7 @@ class _Netlink:
         self.sock.sendto(header + body, (0, 0))
         deadline = time.monotonic() + 2
         while time.monotonic() < deadline:
-            if self.stopped.is_set():
+            if self.stopped.is_set() and not allow_stopped:
                 raise _Stopped
             record = self.receive()
             if record is None or record[1] != self.seq:
@@ -224,27 +226,53 @@ class _Netlink:
             raise ValueError("NFC device has no supported protocols")
         poll = device + _attr(PROTOCOLS, bytes(attrs[PROTOCOLS]))
         self.sock.setsockopt(SOL_NETLINK, NETLINK_ADD_MEMBERSHIP, group)
-        # START_POLL ends on discovery. Closing the owning netlink socket
-        # cancels any poll still in progress when the worker exits.
-        while not self.stopped.is_set():
-            self.request(self.family, START_POLL, poll)
-            if not self.wait_event((TARGETS_FOUND, index, None)):
-                return
-            selection = self.request(self.family, GET_TARGET, device, GET_TARGET,
-                                     target_protocols=protocols)
-            if selection is None:  # A tag left between TARGETS_FOUND and GET_TARGET.
-                continue
-            target, protocol = selection
-            if self.stopped.is_set():
-                return
-            with closing(socket.socket(AF_NFC, socket.SOCK_SEQPACKET, NFC_SOCKPROTO_RAW)) as raw:
-                _connect_target(raw, index, target, protocol)
+        powered_here = False
+        polling = False
+        try:
+            try:
+                self.request(self.family, DEV_UP, device)
+                powered_here = True
+            except OSError as exc:
+                if exc.errno != errno.EALREADY:
+                    raise
+            while not self.stopped.is_set():
+                try:
+                    self.request(self.family, START_POLL, poll)
+                except _Stopped:
+                    polling = None  # Closing this netlink socket cancels an uncertain start.
+                    raise
+                polling = True
+                if not self.wait_event((TARGETS_FOUND, index, None)):
+                    return
+                polling = False  # TARGETS_FOUND ends the kernel poll.
+                selection = self.request(self.family, GET_TARGET, device, GET_TARGET,
+                                         target_protocols=protocols)
+                if selection is None:  # A tag left between TARGETS_FOUND and GET_TARGET.
+                    continue
+                target, protocol = selection
                 if self.stopped.is_set():
                     return
-                emit("found", {"device_name": name, "device_index": index})
-                if not self.wait_event((TARGET_LOST, wire_name, target)):
-                    return
-            emit("lost", {"device_name": name, "device_index": index})
+                with closing(socket.socket(AF_NFC, socket.SOCK_SEQPACKET, NFC_SOCKPROTO_RAW)) as raw:
+                    _connect_target(raw, index, target, protocol)
+                    if self.stopped.is_set():
+                        return
+                    emit("found", {"device_name": name, "device_index": index})
+                    if not self.wait_event((TARGET_LOST, wire_name, target)):
+                        return
+                emit("lost", {"device_name": name, "device_index": index})
+        finally:
+            if polling is True:
+                try:
+                    self.request(self.family, STOP_POLL, device, allow_stopped=True)
+                except OSError:
+                    polling = None
+                else:
+                    polling = False
+            if powered_here and polling is False:
+                try:
+                    self.request(self.family, DEV_DOWN, device, allow_stopped=True)
+                except OSError:
+                    pass
 
     def wait_event(self, expected):
         while not self.stopped.is_set():
@@ -256,7 +284,7 @@ class _Netlink:
 
 
 class NfcTagMonitor:
-    """Start and stop a background listener without changing device power."""
+    """Listen for presence and balance NFC power-up only when needed."""
 
     def __init__(self, on_event, on_error=None, device_name="nfc0"):
         self._emit = on_event

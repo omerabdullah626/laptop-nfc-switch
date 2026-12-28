@@ -21,7 +21,7 @@ Reading status normally does not need elevation. Changing the radio state requir
 Run the desktop app as your normal user. Monitoring `nfc0` can require `CAP_NET_ADMIN`. With NFC on, the app uses `pkexec` and your desktop’s graphical polkit agent. Expect up to two prompts on first use or after a helper update.
 
 1. **Install or update.** The app checks the local `nfc_monitor.py` against `nfc_monitor.sha256`. If the installed copy is missing or outdated, it requests authorization for `/usr/bin/install` to copy a sealed snapshot from `/proc/self/fd/0` to `/usr/local/libexec/laptop-nfc-switch/nfc_monitor.py` as root:root with mode `0644`. This requires Linux memfd sealing and procfs. Editing the checkout during the prompt cannot change the snapshot.
-2. **Start monitoring.** Before each launch, the app verifies that the installed file is regular, that it and its parent directories are root-owned, free of symlinks and protected from group and other writes, and that its SHA-256 matches the local source. Unsafe paths or failed checks stop the launch. A matching installation skips the install prompt. The app requests authorization for `/usr/bin/python3 -I -S /usr/local/libexec/laptop-nfc-switch/nfc_monitor.py --monitor`. The helper accepts only `--monitor` and sends only `found`, `lost`, or `error` JSON events.
+2. **Start monitoring.** Before each launch, the app verifies that the installed file is regular, that it and its parent directories are root-owned, free of symlinks and protected from group and other writes, and that its SHA-256 matches the local source. Unsafe paths or failed checks stop the launch. A matching installation skips the install prompt. The app requests authorization for `/usr/bin/python3 -I -S /usr/local/libexec/laptop-nfc-switch/nfc_monitor.py --monitor`. The helper powers up `nfc0` before polling, then powers it down on stop only if it powered it up. It accepts only `--monitor` and sends only `found`, `lost`, or `error` JSON events.
 
 **Only approve expected prompts from a checkout you trust.** The local checksum detects changes to the helper alone. Anyone who can modify the checkout can also replace the checksum or the launcher. Review helper changes before updating the checksum. The app never asks root Python to run a project path and needs no permanent sudo rule or Python capabilities.
 
@@ -39,7 +39,28 @@ Windows may require **Run as administrator** to enable or disable the NFC device
 
 ## Tag alerts
 
-While the app is open and NFC is on, Linux starts a presence-only monitor for `nfc0`. It plays the bundled chime when the kernel reports a tag found and shows a tag-lost status when it leaves range. The app does not read, store, or display tag contents or identifiers. Closing the app or switching NFC off stops monitoring. A compatible tag and the Linux NFC event interface are needed to verify the physical alert; mock tests do not simulate actual hardware.
+While the app is open and NFC is on, Linux starts a presence-only monitor for `nfc0`. It plays the bundled chime once for each tag-found event, not continuously while a tag is held in range. Found/lost messages and their timestamps automatically clear back to **Listening** after 3 seconds. The app does not read, store, or display card contents, UID, or other tag identifiers; it receives only presence events. Closing the app or switching NFC off stops monitoring.
+
+## Hardware tested and requirements
+
+### Confirmed device
+
+Tag presence and the chime were confirmed by the user on an **HP EliteBook 840 G8** running Linux. The system exposes its reader as **NXP1002:00**, using the `nxp_nci_i2c` driver, as `/sys/class/nfc/nfc0` and an `rfkill` device named `nfc0`. The Linux monitor powers the NFC controller before polling and powers it down on stop only if the monitor powered it up.
+
+### Other Linux laptops
+
+NFC toggle support alone does not guarantee tag monitoring. A compatible laptop needs all of the following:
+
+- A built-in NFC controller supported by the Linux kernel NFC/NCI stack and a working device such as `/sys/class/nfc/nfc0`.
+- An `rfkill` NFC entry named `nfc0` for this app's current device selection. Other device names are not automatically selected.
+- Kernel NFC generic-netlink events and permission to poll, authorized through the desktop's graphical polkit agent (`pkexec`); do not run the whole GUI as root.
+- A Linux audio player (`paplay`, `pw-play`, or `aplay`) for the bundled WAV chime.
+
+Drivers and firmware vary by laptop and distribution. If the kernel does not expose an NFC device or event monitoring is denied, the toggle or tag alerts may remain unavailable; check the app's status message. Other laptop models have not been verified.
+
+### Windows 11
+
+The NFC radio switch can target an identified Windows NFC/Proximity PnP device, but tag-presence monitoring and chimes are currently Linux-only. Windows hardware behavior has not been validated on this laptop in this project.
 
 ## Tests
 

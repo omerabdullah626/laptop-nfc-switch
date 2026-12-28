@@ -81,7 +81,9 @@ class FakeSocket:
         self.requests = []
         self.family = FAMILY + attr(0x8007, GROUPS)
         self.device = DEVICE
+        self.device_is_up = False
         self.start_error = 0
+        self.dev_up_error = 0
         self.dump = lambda seq: [message(8, TARGET, seq, flags=2), done(seq)]
         self.dump_refs = []
         self.dump_sent = threading.Event()
@@ -113,6 +115,15 @@ class FakeSocket:
                 self.inbox.put((data, (0, 0)))
             self.dump_sent.set()
             return size
+        elif cmd in (2, 3, 7):
+            error = self.dev_up_error if cmd == 2 else 0
+            if cmd == 2 and not error:
+                self.device_is_up = True
+            elif cmd == 2 and error == errno.EALREADY:
+                self.device_is_up = True
+            elif cmd == 3 and not error:
+                self.device_is_up = False
+            reply = packet(2, seq, struct.pack("=i", -error) + data[:16])
         else:
             error = self.start_error if cmd == 6 else errno.EINVAL
             reply = packet(2, seq, struct.pack("=i", -error) + data[:16])
@@ -171,6 +182,23 @@ class MonitorTests(unittest.TestCase):
         self.assertIsInstance(self.errors[0], str)
         self.assertNotIn("secret", self.errors[0])
 
+    def test_device_is_powered_before_poll_and_released_after_stop(self):
+        self.monitor.start()
+        self.assertTrue(self.sock.started.wait(1))
+        self.monitor.stop()
+        self.assertEqual([request[1] for request in self.sock.requests], [3, 1, 2, 6, 7, 3])
+        self.assertEqual(self.sock.requests[2][3], INDEX)
+        self.assertEqual(self.sock.requests[-1][3], INDEX)
+        self.assertFalse(self.sock.device_is_up)
+
+    def test_already_powered_device_is_not_taken_down(self):
+        self.sock.dev_up_error = errno.EALREADY
+        self.monitor.start()
+        self.assertTrue(self.sock.started.wait(1))
+        self.monitor.stop()
+        self.assertEqual([request[1] for request in self.sock.requests], [3, 1, 2, 6, 7])
+        self.assertTrue(self.sock.device_is_up)
+
     def test_explicit_lifecycle_and_exact_wire_requests(self):
         self.assertFalse(self.monitor.running)
         self.monitor.stop()
@@ -186,7 +214,10 @@ class MonitorTests(unittest.TestCase):
         self.assertEqual(self.sock.requests, [
             (16, 3, 1, attr(2, b"nfc\0"), (0, 0)),
             (42, 1, 1, INDEX, (0, 0)),
+            (42, 2, 5, INDEX, (0, 0)),
             (42, 6, 5, INDEX + MASK, (0, 0)),
+            (42, 7, 5, INDEX, (0, 0)),
+            (42, 3, 5, INDEX, (0, 0)),
         ])
         self.assertTrue(self.sock.closed.is_set())
         self.assertFalse(self.monitor.running)
@@ -220,7 +251,7 @@ class MonitorTests(unittest.TestCase):
         self.monitor.stop()
         self.assertTrue(self.targets[1].closed)
         self.assertTrue(self.sock.closed.is_set())
-        self.assertEqual([r[1] for r in self.sock.requests], [3, 1, 6, 8, 6, 8])
+        self.assertEqual([r[1] for r in self.sock.requests], [3, 1, 2, 6, 8, 6, 8, 3])
         self.assertTrue(self.events.empty())
         self.assertEqual(self.errors, [])
 
@@ -252,7 +283,7 @@ class MonitorTests(unittest.TestCase):
         self.assertTrue(self.sock.waiting_for_done.wait(1))
         self.assertTrue(self.events.empty())
         self.connect.assert_not_called()
-        self.sock.inbox.put((lost() + packet(3, 4, b"", 2), (0, 0)))
+        self.sock.inbox.put((lost() + packet(3, 5, b"", 2), (0, 0)))
         self.assertEqual(self.events.get(timeout=1), ("found", DETAIL))
         self.assertEqual(self.events.get(timeout=1), ("lost", DETAIL))
         self.monitor.stop()
@@ -362,7 +393,8 @@ class MonitorTests(unittest.TestCase):
     def test_busy_poll_is_never_stopped(self):
         self.sock.start_error = errno.EBUSY
         self.failed()
-        self.assertEqual(self.sock.requests[-1][1], 6)
+        self.assertNotIn(7, [request[1] for request in self.sock.requests])
+        self.assertEqual(self.sock.requests[-1][1], 3)
 
     def test_malformed_notification_cleans_up(self):
         self.monitor.start()
@@ -370,7 +402,7 @@ class MonitorTests(unittest.TestCase):
         self.sock.inbox.put((message(9, attr(1, b"x") + attr(7, b"secret")), (0, 0)))
         self.assertTrue(self.sock.closed.wait(1))
         self.monitor.stop()
-        self.assertEqual(self.sock.requests[-1][1], 6)
+        self.assertEqual([request[1] for request in self.sock.requests][-2:], [7, 3])
         self.assertTrue(self.events.empty())
         self.assertEqual(len(self.errors), 1)
         self.assertNotIn("secret", self.errors[0])

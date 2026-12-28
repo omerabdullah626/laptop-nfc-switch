@@ -582,6 +582,8 @@ class NfcSettingsApp(tk.Tk):
         self._monitor_error = ""
         self._tag_state = "idle"
         self._tag_time = None
+        self._tag_reset_job = None
+        self._tag_reset_token = 0
         self._chime_procs = []
 
         self.title("NFC Settings")
@@ -1055,7 +1057,18 @@ class NfcSettingsApp(tk.Tk):
         except Exception:
             pass
 
+    def _cancel_tag_status_reset(self):
+        self._tag_reset_token = getattr(self, "_tag_reset_token", 0) + 1
+        job = getattr(self, "_tag_reset_job", None)
+        self._tag_reset_job = None
+        if job is not None:
+            try:
+                self.after_cancel(job)
+            except tk.TclError:
+                pass
+
     def _stop_tag_monitor(self):
+        self._cancel_tag_status_reset()
         self._monitor_id += 1
         monitor = self._monitor
         self._monitor = None
@@ -1127,10 +1140,23 @@ class NfcSettingsApp(tk.Tk):
             return
         if event not in ("found", "lost"):
             return
+        self._cancel_tag_status_reset()
         if should_play_chime(event, self._status["enabled"]):
             self._play_tag_chime()
         self._tag_state = event
         self._tag_time = datetime.now().strftime("%H:%M:%S")
+        token = self._tag_reset_token
+
+        def reset_status():
+            if (self._closing or token != self._tag_reset_token
+                    or self._tag_state != event):
+                return
+            self._tag_reset_job = None
+            self._tag_state = "watching"
+            self._tag_time = None
+            self._render_tag_status()
+
+        self._tag_reset_job = self.after(3000, reset_status)
         self._render_tag_status()
 
     def _handle_monitor_error(self, monitor_id, error_message):

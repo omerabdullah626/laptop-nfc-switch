@@ -22,6 +22,31 @@ class NotificationPolicyTests(unittest.TestCase):
                 app.NfcSettingsApp._stop_tag_monitor(ui)
                 selected.return_value.stop.assert_called_once()
 
+    def test_found_status_resets_to_listening_automatically(self):
+        ui = Mock(_monitor_id=4, _closing=False, _status={"enabled": True},
+                  _tag_state="watching", _tag_time=None, _monitor_error="",
+                  _tag_reset_job=None, _tag_reset_token=0)
+        app.NfcSettingsApp._handle_monitor_event(ui, 4, "found")
+        reset = ui.after.call_args.args[1]
+
+        reset()
+
+        self.assertEqual(ui._tag_state, "watching")
+        self.assertIsNone(ui._tag_time)
+        ui._render_tag_status.assert_called()
+
+    def test_stale_reset_does_not_hide_a_later_tag_event(self):
+        ui = Mock(_monitor_id=4, _closing=False, _status={"enabled": True},
+                  _tag_state="watching", _tag_time=None, _monitor_error="",
+                  _tag_reset_job=None, _tag_reset_token=0)
+        app.NfcSettingsApp._handle_monitor_event(ui, 4, "found")
+        reset = ui.after.call_args.args[1]
+        app.NfcSettingsApp._handle_monitor_event(ui, 4, "lost")
+
+        reset()
+
+        self.assertEqual(ui._tag_state, "lost")
+
     def test_chime_only_for_found_event_while_nfc_is_enabled(self):
         self.assertTrue(app.should_play_chime("found", True))
         self.assertFalse(app.should_play_chime("lost", True))
