@@ -1,4 +1,4 @@
-<img src="assets/nfc-switch-icon.png" alt="NFC record player" width="96" height="96">
+<img src="assets/nfc-record.png" alt="NFC record player" width="96" height="96">
 
 # Laptop NFC Switch
 

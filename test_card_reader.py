@@ -76,6 +76,12 @@ class ReaderTests(unittest.TestCase):
                 self.skipTest(str(exc))
             raise
         self.addCleanup(window._on_close)
+        self.assertEqual(window._header_icon.width(), 72)
+        if window._system == "Linux":
+            launcher = (app.ASSETS_DIR.parent / "laptop-nfc-switch.desktop").read_text()
+            self.assertIn(f"StartupWMClass={window.winfo_class()}\n", launcher)
+            self.assertIn(f"/assets/{app.APP_ICON_PNG.name}\n", launcher)
+            self.assertEqual(window._window_icon.width(), 240)
         window._system = "Linux"
         window._status.update(available=True, enabled=True)
         window._sync_tag_monitor()

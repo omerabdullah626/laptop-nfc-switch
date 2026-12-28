@@ -17,8 +17,9 @@ from nfc_launcher import PkexecTagMonitor
 from widgets import THEME, DetailIcon, NfcIcon, StatusBanner, StatusGlyph, TagStatusIcon, ToggleSwitch
 
 ASSETS_DIR = Path(__file__).resolve().parent / "assets"
-APP_ICON_PNG = ASSETS_DIR / "nfc-switch-icon.png"
-APP_ICON_ICO = ASSETS_DIR / "nfc-switch-icon.ico"
+APP_ICON_PNG = ASSETS_DIR / "nfc-record.png"
+HEADER_LOGO = ASSETS_DIR / "nfc-record-header.png"
+APP_ICON_ICO = ASSETS_DIR / "nfc-record.ico"
 TAG_CHIME_PATH = ASSETS_DIR / "tag-chime.wav"
 DEFAULT_NFC_DEVICE = "nfc0"
 
@@ -185,7 +186,7 @@ class NfcSettingsApp(tk.Tk):
     """Main Windows 11 Settings-inspired window for laptop NFC control."""
 
     def __init__(self):
-        super().__init__()
+        super().__init__(className="laptop-nfc-switch")
         self._system = platform.system()
         self._family = _pick_font_family(self)
         self._queue = _UiQueue(self, self._poll_queue)
@@ -231,41 +232,25 @@ class NfcSettingsApp(tk.Tk):
         self._render_tag_status()
         self.after(20, self.refresh)
 
-    def _load_icon_photo(self, target_px=None):
-        if not APP_ICON_PNG.is_file():
-            return None
-        try:
-            photo = tk.PhotoImage(file=str(APP_ICON_PNG))
-        except (tk.TclError, OSError):
-            return None
-        if target_px:
-            max_dim = max(photo.width(), photo.height())
-            factor = max(1, (max_dim + target_px - 1) // target_px)
-            if factor > 1:
-                photo = photo.subsample(factor, factor)
-        return photo
-
     def _apply_window_icon(self):
-        ico_applied = False
-        if (self._system or "").lower() == "windows" and APP_ICON_ICO.is_file():
+        # Use a pre-scaled logo so Tk does not skip pixels in the fine line art.
+        try:
+            self._header_icon = tk.PhotoImage(master=self, file=str(HEADER_LOGO))
+        except (tk.TclError, OSError):
+            self._header_icon = None  # The header draws a fallback NFC symbol.
+
+        if self._system == "Windows" and APP_ICON_ICO.is_file():
             try:
                 self.iconbitmap(default=str(APP_ICON_ICO))
-                ico_applied = True
-            except (tk.TclError, OSError):
-                ico_applied = False
-        if not ico_applied:
-            win_photo = self._load_icon_photo(target_px=256)
-            if win_photo is not None:
-                self._window_icon = win_photo
-                try:
-                    self.iconphoto(True, self._window_icon)
-                except tk.TclError:
-                    pass
-        if self._window_icon is not None:
-            factor = (max(self._window_icon.width(), self._window_icon.height()) + 47) // 48
-            self._header_icon = self._window_icon.subsample(factor)
-        else:
-            self._header_icon = self._load_icon_photo(target_px=48)
+                return
+            except tk.TclError:
+                pass
+        try:
+            self._window_icon = tk.PhotoImage(master=self, file=str(APP_ICON_PNG))
+            self.iconphoto(True, self._window_icon)
+        except (tk.TclError, OSError):
+            if self._header_icon is not None:
+                self.iconphoto(True, self._header_icon)
 
     def _font(self, size, weight="normal"):
         return (self._family, size, weight)
