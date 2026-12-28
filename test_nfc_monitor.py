@@ -52,6 +52,10 @@ def lost(name=b"nfc2", target=99):
     return message(12, attr(2, name + b"\0") + number(4, target))
 
 
+def found():
+    return message(9, INDEX)
+
+
 def done(seq, status=0, flags=2):
     return packet(3, seq, struct.pack("=i", status), flags)
 
@@ -77,7 +81,9 @@ class FakeSocket:
         self.closed = threading.Event()
         self.started = threading.Event()
         self.second_started = threading.Event()
+        self.third_started = threading.Event()
         self.start_count = 0
+        self.start_events = []
         self.requests = []
         self.family = FAMILY + attr(0x8007, GROUPS)
         self.device = DEVICE
@@ -131,12 +137,16 @@ class FakeSocket:
                 for event in self.separate_before_ack:
                     self.inbox.put((event, (0, 0)))
                 self.separate_before_ack.clear()
+                if self.start_events:
+                    self.before_ack = self.start_events.pop(0) + self.before_ack
                 reply = self.before_ack + reply
                 self.before_ack = b""
                 self.started.set()
                 self.start_count += 1
                 if self.start_count == 2:
                     self.second_started.set()
+                if self.start_count == 3:
+                    self.third_started.set()
         self.inbox.put((reply, (0, 0)))
         return size
 
@@ -199,6 +209,18 @@ class MonitorTests(unittest.TestCase):
         self.assertEqual([request[1] for request in self.sock.requests], [3, 1, 2, 6, 7])
         self.assertTrue(self.sock.device_is_up)
 
+    def test_rearmed_poll_detects_next_tap_after_quiet(self):
+        self.sock.start_events = [found()]
+        with patch.object(nfc_monitor, "PRESENCE_QUIET_SECONDS", 0.05):
+            self.monitor.start()
+            self.assertEqual(self.events.get(timeout=1), ("found", DETAIL))
+            self.assertTrue(self.sock.second_started.wait(1))
+            self.assertEqual(self.events.get(timeout=1), ("lost", DETAIL))
+            self.sock.inbox.put((found(), (0, 0)))
+            self.assertEqual(self.events.get(timeout=1), ("found", DETAIL))
+            self.assertTrue(self.sock.third_started.wait(1))
+            self.monitor.stop()
+
     def test_explicit_lifecycle_and_exact_wire_requests(self):
         self.assertFalse(self.monitor.running)
         self.monitor.stop()
@@ -223,36 +245,19 @@ class MonitorTests(unittest.TestCase):
         self.assertFalse(self.monitor.running)
         self.assertEqual(self.errors, [])
 
-    def test_separate_event_before_ack_activation_loss_and_repeat(self):
-        self.sock.separate_before_ack = [message(9, number(1, 0)), message(9, INDEX)]
+    def test_rearms_on_repeated_detects_without_target_lost(self):
+        self.sock.separate_before_ack = [message(9, number(1, 0)), found()]
+        self.sock.start_events = [found()]
         self.monitor.start()
         self.assertEqual(self.events.get(timeout=1), ("found", DETAIL))
-        self.assertEqual(self.sock.requests[-1], (42, 8, 0x301, INDEX, (0, 0)))
-        self.connect.assert_called_once()
-        call_args = self.connect.call_args.args
-        self.assertEqual(call_args[0], 123)
-        self.assertNotIsInstance(call_args[1], bytes)
-        self.assertEqual(
-            ctypes.string_at(call_args[1], call_args[2]),
-            struct.pack("=H2xIII", 39, 2, 99, 2),
-        )
-        self.assertEqual(call_args[2], 16)
-        self.assertFalse(self.targets[0].closed)
-        gc.collect()
-        self.assertTrue(all(ref() is None for ref in self.sock.dump_refs))
-        self.sock.started.clear()
-        self.sock.inbox.put((lost(), (0, 0)))
-        self.assertEqual(self.events.get(timeout=1), ("lost", DETAIL))
-        self.assertTrue(self.targets[0].closed)
-        self.assertTrue(self.sock.started.wait(1))
-        self.sock.inbox.put((message(9, INDEX), (0, 0)))
-        self.assertEqual(self.events.get(timeout=1), ("found", DETAIL))
-        self.assertEqual(len(self.targets), 2)
-        self.monitor.stop()
-        self.assertTrue(self.targets[1].closed)
-        self.assertTrue(self.sock.closed.is_set())
-        self.assertEqual([r[1] for r in self.sock.requests], [3, 1, 2, 6, 8, 6, 8, 3])
+        self.assertTrue(self.sock.third_started.wait(1))
+        self.assertEqual(self.sock.requests[-1], (42, 6, 5, INDEX + MASK, (0, 0)))
+        self.assertEqual(self.connect.call_count, 2)
+        self.assertTrue(all(target.closed for target in self.targets))
         self.assertTrue(self.events.empty())
+        self.monitor.stop()
+        self.assertTrue(self.sock.closed.is_set())
+        self.assertEqual([r[1] for r in self.sock.requests], [3, 1, 2, 6, 8, 6, 8, 6, 7, 3])
         self.assertEqual(self.errors, [])
 
     def test_filters_notifications_and_stops_while_active(self):
@@ -261,15 +266,15 @@ class MonitorTests(unittest.TestCase):
                                 + message(9, INDEX + attr(7, b"secret")))
         self.monitor.start()
         self.assertEqual(self.events.get(timeout=1), ("found", DETAIL))
-        self.sock.started.clear()
+        self.assertTrue(self.sock.second_started.wait(1))
+        self.assertTrue(self.targets[0].closed)
         self.sock.inbox.put((lost(), (123, 0)))
         self.sock.inbox.put((lost(b"nfc20") + lost(target=98) +
-                             message(12, INDEX + number(4, 99)) + message(9, INDEX), (0, 0)))
-        self.assertFalse(self.sock.started.wait(0.1))
-        self.assertFalse(self.targets[0].closed)
+                             message(12, INDEX + number(4, 99)), (0, 0)))
+        self.assertFalse(self.sock.third_started.wait(0.1))
         self.monitor.stop()
-        self.assertTrue(self.targets[0].closed)
         self.assertTrue(self.sock.closed.is_set())
+        self.assertTrue(all(target.closed for target in self.targets))
         self.assertTrue(self.events.empty())
         self.assertEqual(self.errors, [])
 
@@ -285,7 +290,8 @@ class MonitorTests(unittest.TestCase):
         self.connect.assert_not_called()
         self.sock.inbox.put((lost() + packet(3, 5, b"", 2), (0, 0)))
         self.assertEqual(self.events.get(timeout=1), ("found", DETAIL))
-        self.assertEqual(self.events.get(timeout=1), ("lost", DETAIL))
+        self.assertTrue(self.sock.second_started.wait(1))
+        self.assertTrue(self.events.empty())
         self.monitor.stop()
         self.assertEqual(self.errors, [])
 
@@ -357,13 +363,16 @@ class MonitorTests(unittest.TestCase):
         self.assertIn("unsupported", self.errors[0])
         self.assertTrue(self.events.empty())
 
-    def test_connect_failure_closes_target(self):
-        self.sock.before_ack = message(9, INDEX)
+    def test_target_removed_before_connect_does_not_stop_monitor(self):
+        self.sock.before_ack = found()
         self.connect.return_value = -1
         self.enterContext(patch.object(ctypes, "get_errno", return_value=errno.ENODEV))
-        self.failed()
+        self.monitor.start()
+        self.assertTrue(self.sock.second_started.wait(1))
         self.assertTrue(self.targets[0].closed)
         self.assertTrue(self.events.empty())
+        self.assertTrue(self.errors == [])
+        self.monitor.stop()
 
     def test_wrong_name(self):
         self.sock.device = INDEX + attr(2, b"nfc20\0") + MASK

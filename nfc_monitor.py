@@ -32,6 +32,7 @@ DEVICE_INDEX, DEVICE_NAME, PROTOCOLS, TARGET_INDEX = 1, 2, 3, 4
 AF_NFC = getattr(socket, "AF_NFC", 39)
 NFC_SOCKPROTO_RAW = 0
 NFC_PROTOCOL_MASK = 0xfe  # Linux NFC protocol numbers 1 through 7
+PRESENCE_QUIET_SECONDS = 2.0
 _HEADER = struct.Struct("=IHHII")
 _ATTR = struct.Struct("=HH")
 
@@ -228,6 +229,8 @@ class _Netlink:
         self.sock.setsockopt(SOL_NETLINK, NETLINK_ADD_MEMBERSHIP, group)
         powered_here = False
         polling = False
+        present = False
+        last_found = 0.0
         try:
             try:
                 self.request(self.family, DEV_UP, device)
@@ -242,24 +245,47 @@ class _Netlink:
                     polling = None  # Closing this netlink socket cancels an uncertain start.
                     raise
                 polling = True
-                if not self.wait_event((TARGETS_FOUND, index, None)):
-                    return
-                polling = False  # TARGETS_FOUND ends the kernel poll.
-                selection = self.request(self.family, GET_TARGET, device, GET_TARGET,
-                                         target_protocols=protocols)
-                if selection is None:  # A tag left between TARGETS_FOUND and GET_TARGET.
-                    continue
-                target, protocol = selection
-                if self.stopped.is_set():
-                    return
-                with closing(socket.socket(AF_NFC, socket.SOCK_SEQPACKET, NFC_SOCKPROTO_RAW)) as raw:
-                    _connect_target(raw, index, target, protocol)
+                while not self.stopped.is_set():
+                    if not self.wait_event((TARGETS_FOUND, index, None), timeout=0.1):
+                        if present and time.monotonic() - last_found >= PRESENCE_QUIET_SECONDS:
+                            emit("lost", {"device_name": name, "device_index": index})
+                            present = False
+                        continue
+                    polling = False  # TARGETS_FOUND ends the kernel poll.
+                    selection = self.request(self.family, GET_TARGET, device, GET_TARGET,
+                                             target_protocols=protocols)
+                    if selection is None:  # A tag left between TARGETS_FOUND and GET_TARGET.
+                        if present:
+                            emit("lost", {"device_name": name, "device_index": index})
+                            present = False
+                        break
+                    now = time.monotonic()
+                    expired = present and now - last_found >= PRESENCE_QUIET_SECONDS
+                    target, protocol = selection
                     if self.stopped.is_set():
                         return
-                    emit("found", {"device_name": name, "device_index": index})
-                    if not self.wait_event((TARGET_LOST, wire_name, target)):
-                        return
-                emit("lost", {"device_name": name, "device_index": index})
+                    try:
+                        with closing(socket.socket(AF_NFC, socket.SOCK_SEQPACKET,
+                                                   NFC_SOCKPROTO_RAW)) as raw:
+                            _connect_target(raw, index, target, protocol)
+                    except OSError as exc:
+                        gone_errors = {errno.ENODEV, errno.ENXIO, errno.ENOTCONN,
+                                       getattr(errno, "EHOSTDOWN", -1)}
+                        if exc.errno not in gone_errors:
+                            raise
+                        if present:
+                            emit("lost", {"device_name": name, "device_index": index})
+                            present = False
+                        break
+                    if expired:
+                        emit("lost", {"device_name": name, "device_index": index})
+                    if not present or expired:
+                        emit("found", {"device_name": name, "device_index": index})
+                    present = True
+                    last_found = now
+                    # Releasing the raw socket deactivates this target. Restart
+                    # polling; NCI drivers may not send TARGET_LOST on tag removal.
+                    break
         finally:
             if polling is True:
                 try:
@@ -274,8 +300,11 @@ class _Netlink:
                 except OSError:
                     pass
 
-    def wait_event(self, expected):
+    def wait_event(self, expected, timeout=None):
+        deadline = time.monotonic() + timeout if timeout is not None else None
         while not self.stopped.is_set():
+            if deadline is not None and time.monotonic() >= deadline:
+                return False
             if not self.events:
                 self.receive()
             elif self.events.popleft() == expected:
