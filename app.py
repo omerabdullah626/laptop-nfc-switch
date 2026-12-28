@@ -156,7 +156,7 @@ def _guidance_for_platform(system_name, permission_issue, hard_blocked):
         lines = [
             "Linux uses rfkill to inspect and toggle NFC devices.",
             "If toggling fails with permission denied, make sure your account has write access to /dev/rfkill (for example, via a udev rule or your distribution's rfkill group).",
-            "Alternatively, launch this app with elevated privileges (such as sudo or pkexec) only when you need to change the radio state.",
+            "Keep the desktop app running as your normal user.",
         ]
     elif lower == "windows":
         lines = [

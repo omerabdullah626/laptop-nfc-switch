@@ -7,13 +7,14 @@ import io
 import os
 import queue
 import socket
+import stat
 import struct
 import subprocess
 import threading
 import unittest
 import weakref
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import nfc_monitor
 from nfc_monitor import NfcTagMonitor
@@ -411,7 +412,35 @@ class HelperTests(unittest.TestCase):
         monitor.return_value.start.assert_called_once()
         monitor.return_value.stop.assert_called_once()
 
+    destination = Path("/usr/local/libexec/laptop-nfc-switch/nfc_monitor.py")
+    prefix = ["/usr/bin/pkexec", "--disable-internal-agent"]
+    install = prefix + ["/usr/bin/install", "-D", "-T", "-o", "0", "-g", "0",
+                        "-m", "0644", "--", "/proc/self/fd/0", str(destination)]
+    run_command = prefix + ["/usr/bin/python3", "-I", "-S", str(destination), "--monitor"]
+
     def setUp(self):
+        self.source = Path(nfc_monitor.__file__).resolve()
+        self.reviewed = self.source.read_bytes()
+        self.local = self.installed = self.reviewed
+        self.metadata = Mock(st_uid=0, st_mode=stat.S_IFREG | 0o644)
+        self.directory = Mock(st_uid=0, st_mode=stat.S_IFDIR | 0o755)
+
+        def metadata(path):
+            if path == self.destination:
+                if self.installed is None:
+                    raise FileNotFoundError
+                return self.metadata
+            self.assertIn(path, self.destination.parents)
+            return self.directory
+
+        def read(path):
+            if path == self.source:
+                return self.local
+            self.assertEqual(path, self.destination)
+            return self.installed
+
+        self.enterContext(patch.object(Path, "lstat", metadata))
+        self.enterContext(patch.object(Path, "read_bytes", read))
         self.launch = self.enterContext(patch("subprocess.Popen"))
         self.proc = self.launch.return_value
         self.proc.stdin = io.BytesIO()
@@ -430,10 +459,120 @@ class HelperTests(unittest.TestCase):
         self.monitor.stop()
         self.assertEqual(self.events, [("found", {}), ("lost", {})])
         self.launch.assert_called_once_with(
-            ["/usr/bin/pkexec", "--disable-internal-agent", "/usr/bin/python3",
-             "-I", "-S", str(Path(nfc_monitor.__file__).resolve()), "--monitor"],
+            self.run_command,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         self.proc.wait.assert_called_once()
+
+    def simulate_install(self, status=0, update=True):
+        installer = Mock()
+        def launch(command, **kwargs):
+            if command == self.install:
+                stream = kwargs["stdin"]
+                self.snapshot = stream.read()
+                with self.assertRaises(PermissionError):
+                    os.write(stream.fileno(), b"tamper")
+                return installer
+            return self.proc
+
+        def wait():
+            if update:
+                self.installed = self.reviewed
+            return status
+
+        installer.wait.side_effect = wait
+        self.launch.side_effect = launch
+        return installer
+
+    def commands(self):
+        return [call.args[0] for call in self.launch.call_args_list]
+
+    def test_first_install_before_launch(self):
+        self.installed = None
+        self.simulate_install()
+        self.monitor.start()
+        self.errors.get(timeout=1)
+        self.assertEqual(self.commands(), [self.install, self.run_command])
+        self.assertEqual(self.snapshot, self.reviewed)
+
+    def test_stale_helper_updated(self):
+        self.installed = b"old"
+        self.simulate_install()
+        self.monitor.start()
+        self.errors.get(timeout=1)
+        self.assertEqual(self.commands(), [self.install, self.run_command])
+
+    def test_install_must_actually_match(self):
+        self.installed = b"old"
+        self.simulate_install(update=False)
+        self.monitor.start()
+        self.errors.get(timeout=1)
+        self.assertEqual(self.commands(), [self.install])
+
+    def test_recheck_owner_after_install(self):
+        self.installed = None
+        self.metadata.st_uid = 1000
+        self.simulate_install()
+        self.monitor.start()
+        self.errors.get(timeout=1)
+        self.assertEqual(self.commands(), [self.install])
+
+    def test_unsafe_existing_path_fails_closed(self):
+        self.launch.side_effect = PermissionError
+        for node, uid, mode in [
+                (self.metadata, 1000, stat.S_IFREG | 0o644),
+                (self.metadata, 0, stat.S_IFREG | 0o664),
+                (self.metadata, 0, stat.S_IFREG | 0o646),
+                (self.metadata, 0, stat.S_IFLNK | 0o777),
+                (self.metadata, 0, stat.S_IFIFO | 0o644),
+                (self.directory, 0, stat.S_IFDIR | 0o775),
+                (self.directory, 1000, stat.S_IFDIR | 0o755)]:
+            with self.subTest(uid=uid, mode=mode):
+                with patch.object(node, "st_uid", uid), patch.object(node, "st_mode", mode):
+                    monitor = nfc_monitor.PkexecTagMonitor(None, self.errors.put)
+                    monitor.start()
+                    self.errors.get(timeout=1)
+                    monitor.stop()
+                    self.launch.assert_not_called()
+
+    def test_unreviewed_source_refused(self):
+        self.local = self.installed = b"changed"
+        self.monitor.start()
+        self.errors.get(timeout=1)
+        self.launch.assert_not_called()
+
+    def test_source_changed_during_prompt_blocks_launch(self):
+        self.installed = None
+        installer = self.simulate_install()
+
+        def changed():
+            self.installed = self.reviewed
+            self.local = b"changed during authorization"
+            return 0
+
+        installer.wait.side_effect = changed
+        self.monitor.start()
+        self.errors.get(timeout=1)
+        self.assertEqual(self.commands(), [self.install])
+
+    def test_install_cancelled(self):
+        self.installed = None
+        self.simulate_install(status=126)
+        self.monitor.start()
+        self.assertIn("cancel", self.errors.get(timeout=1).lower())
+        self.assertEqual(self.commands(), [self.install])
+
+    def test_stop_during_install_prevents_launch(self):
+        self.installed = None
+        installer = self.simulate_install()
+        def stopped():
+            self.monitor.stop()
+            self.installed = self.reviewed
+            return 0
+        installer.wait.side_effect = stopped
+        self.monitor.start()
+        self.monitor._thread.join(timeout=1)
+        self.assertEqual(self.commands(), [self.install])
+        self.assertTrue(self.errors.empty())
 
     def test_missing_pkexec(self):
         self.launch.side_effect = FileNotFoundError("secret")
@@ -457,7 +596,13 @@ class HelperTests(unittest.TestCase):
         reader, writer = os.pipe()
         self.proc.stdout = os.fdopen(reader, "rb")
         self.proc.stdin = os.fdopen(writer, "wb")
+        launched = threading.Event()
+        def launch(*args, **kwargs):
+            launched.set()
+            return self.proc
+        self.launch.side_effect = launch
         self.monitor.start()
+        self.assertTrue(launched.wait(1))
         self.monitor.stop()
         self.assertTrue(self.proc.stdin.closed)
         self.assertTrue(self.proc.stdout.closed)

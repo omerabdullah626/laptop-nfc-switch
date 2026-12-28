@@ -1,11 +1,13 @@
 """Opt-in Linux NFC presence notifications. Callbacks run on the worker thread."""
 
 import ctypes
+import hashlib
 import json
 import os
 import re
 import select
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -327,8 +329,47 @@ def run_helper():
         monitor.stop()
 
 
+_SOURCE = Path(__file__).resolve()
+_HELPER = Path("/usr/local/libexec/laptop-nfc-switch/nfc_monitor.py")
+_PKEXEC = ["/usr/bin/pkexec", "--disable-internal-agent"]
+
+
+def _helper_matches(digest):
+    # Check from / down so an unprivileged user cannot replace a checked
+    # component. Only missing paths and stale, safe files are installable.
+    for path in (*reversed(_HELPER.parents), _HELPER):
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            return False
+        expected = stat.S_ISREG if path == _HELPER else stat.S_ISDIR
+        if info.st_uid != 0 or info.st_mode & 0o022 or not expected(info.st_mode):
+            raise PermissionError("Unsafe NFC helper path")
+    return hashlib.sha256(_HELPER.read_bytes()).hexdigest() == digest
+
+
+def _install_helper(source):
+    # Never let a privileged installer reopen a mutable checkout path.
+    import fcntl
+
+    if not hasattr(os, "memfd_create") or not hasattr(os, "MFD_ALLOW_SEALING"):
+        raise OSError("Sealed installation source unavailable")
+    with os.fdopen(os.memfd_create("nfc_monitor.py", os.MFD_ALLOW_SEALING), "w+b") as snapshot:
+        snapshot.write(source)
+        snapshot.seek(0)
+        # linux/fcntl.h values for Python builds missing the seal constants.
+        add_seals = getattr(fcntl, "F_ADD_SEALS", 1024 + 9)
+        # F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL
+        fcntl.fcntl(snapshot, add_seals, 0x0f)
+        command = [*_PKEXEC, "/usr/bin/install", "-D", "-T", "-o", "0", "-g", "0",
+                   "-m", "0644", "--", "/proc/self/fd/0", str(_HELPER)]
+        process = subprocess.Popen(command, stdin=snapshot, stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.DEVNULL)
+    return process.wait()
+
+
 class PkexecTagMonitor:
-    """One graphical authorization per Linux monitoring session."""
+    """Authorize installation when needed, then launch the verified monitor."""
 
     def __init__(self, on_event, on_error, device_name="nfc0"):
         if device_name != "nfc0":
@@ -338,29 +379,58 @@ class PkexecTagMonitor:
         self._stopped = threading.Event()
         self._thread = None
         self._process = None
+        self._lock = threading.Lock()
 
     def start(self):
         if self._thread is not None:
             return
-        command = ["/usr/bin/pkexec", "--disable-internal-agent", "/usr/bin/python3",
-                   "-I", "-S", str(Path(__file__).resolve()), "--monitor"]
-        try:
-            self._process = subprocess.Popen(
-                command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL)
-        except OSError:
-            self._error("Cannot launch NFC monitor. Check that pkexec is installed.")
-            return
-        self._thread = threading.Thread(target=self._read, name="NFC helper", daemon=True)
+        self._thread = threading.Thread(target=self._run, name="NFC helper", daemon=True)
         self._thread.start()
 
     def stop(self):
-        self._stopped.set()
-        if self._process is not None:
-            self._process.stdin.close()
+        with self._lock:
+            self._stopped.set()
+            if self._process is not None:
+                self._process.stdin.close()
         if self._thread is not None and self._thread is not threading.current_thread():
-            # Polkit may still be awaiting a decision. Leave the reader to reap it.
+            # Polkit may still be awaiting a decision. Leave the worker to reap it.
             self._thread.join(timeout=0.5)
+
+    def _run(self):
+        try:
+            message = self._authorize()
+        except (OSError, UnicodeError):
+            message = "Cannot verify or launch NFC helper. Check file permissions and pkexec."
+        if message and not self._stopped.is_set():
+            self._error(message)
+
+    def _authorize(self):
+        source = _SOURCE.read_bytes()
+        digest = hashlib.sha256(source).hexdigest()
+        if digest != _SOURCE.with_suffix(".sha256").read_text(encoding="ascii").strip():
+            return "NFC helper differs from the reviewed version. Check your installation."
+        if not _helper_matches(digest):
+            if self._stopped.is_set():
+                return
+            status = _install_helper(source)
+            if self._stopped.is_set():
+                return
+            if status:
+                return {
+                    126: "NFC helper installation cancelled. Click Refresh to retry.",
+                    127: "NFC helper authorization failed. Check your graphical polkit agent.",
+                }.get(status, "NFC helper installation failed. Click Refresh to retry.")
+            if _SOURCE.read_bytes() != source or not _helper_matches(digest):
+                return "Installed NFC helper failed verification. Monitoring disabled."
+
+        command = [*_PKEXEC, "/usr/bin/python3", "-I", "-S", str(_HELPER), "--monitor"]
+        with self._lock:
+            if self._stopped.is_set():
+                return
+            self._process = subprocess.Popen(
+                command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL)
+        self._read()
 
     def _read(self):
         process = self._process

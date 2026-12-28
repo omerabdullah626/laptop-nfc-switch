@@ -16,9 +16,16 @@ On this laptop, you can also double-click the **Laptop NFC Switch** icon on the 
 
 Reading status normally does not need elevation. Changing the radio state requires permission to run `rfkill block`/`rfkill unblock` for the NFC device. If the app reports permission denied, grant your account narrowly scoped access to `/dev/rfkill` according to your distribution's policy.
 
-Linux tag polling can additionally require `CAP_NET_ADMIN`. With NFC on, the desktop app uses `pkexec` and your desktop’s graphical polkit agent to request administrator authorization for the `nfc0` monitor. The window runs as your normal user. No terminal, permanent policy change, or Python file capabilities are needed. If you cancel, click **Refresh** to retry. If you close the app during authorization, the dialog may remain open. Dismiss it to cancel.
+#### Linux tag monitor authorization
 
-Only approve a prompt you expect from a trusted copy of the app. The helper runs `/usr/bin/python3 -I -S` on the local `nfc_monitor.py` as root. Python isolation does not protect against changes to that file or its containing directory. The helper sends only `found`, `lost`, or `error` JSON events to the app.
+Run the desktop app as your normal user. Monitoring `nfc0` can require `CAP_NET_ADMIN`. With NFC on, the app uses `pkexec` and your desktop’s graphical polkit agent. Expect up to two prompts on first use or after a helper update.
+
+1. **Install or update.** The app checks the local `nfc_monitor.py` against `nfc_monitor.sha256`. If the installed copy is missing or outdated, it requests authorization for `/usr/bin/install` to copy a sealed snapshot from `/proc/self/fd/0` to `/usr/local/libexec/laptop-nfc-switch/nfc_monitor.py` as root:root with mode `0644`. This requires Linux memfd sealing and procfs. Editing the checkout during the prompt cannot change the snapshot.
+2. **Start monitoring.** Before each launch, the app verifies that the installed file is regular, that it and its parent directories are root-owned, free of symlinks and protected from group and other writes, and that its SHA-256 matches the local source. Unsafe paths or failed checks stop the launch. A matching installation skips the install prompt. The app requests authorization for `/usr/bin/python3 -I -S /usr/local/libexec/laptop-nfc-switch/nfc_monitor.py --monitor`. The helper accepts only `--monitor` and sends only `found`, `lost`, or `error` JSON events.
+
+**Only approve expected prompts from a checkout you trust.** The local checksum detects changes to the helper alone. Anyone who can modify the checkout can also replace the checksum or the launcher. Review helper changes before updating the checksum. The app never asks root Python to run a project path and needs no permanent sudo rule or Python capabilities.
+
+Cancel either prompt to skip monitoring. Click **Refresh** to retry. Closing the app or turning NFC off prevents a pending installation from starting a monitor. A graphical prompt may remain open, so dismiss it to avoid authorizing a pending action. An already authorized installation can finish.
 
 ### Windows 11
 
