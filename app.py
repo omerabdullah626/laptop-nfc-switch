@@ -17,9 +17,9 @@ from nfc_launcher import PkexecTagMonitor
 from widgets import THEME, DetailIcon, NfcIcon, StatusBanner, StatusGlyph, TagStatusIcon, ToggleSwitch
 
 ASSETS_DIR = Path(__file__).resolve().parent / "assets"
-APP_ICON_PNG = ASSETS_DIR / "nfc-record.png"
-HEADER_LOGO = ASSETS_DIR / "nfc-record-header.png"
-APP_ICON_ICO = ASSETS_DIR / "nfc-record.ico"
+APP_ICON_PNG = ASSETS_DIR / "nfc-signal.png"
+HEADER_LOGO = ASSETS_DIR / "nfc-signal-header.png"
+APP_ICON_ICO = ASSETS_DIR / "nfc-signal.ico"
 TAG_CHIME_PATH = ASSETS_DIR / "tag-chime.wav"
 DEFAULT_NFC_DEVICE = "nfc0"
 
