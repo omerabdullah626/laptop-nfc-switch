@@ -78,8 +78,11 @@ def _linux_device():
         states = {"blocked", "unblocked"}
         if soft not in states or hard not in states:
             raise RuntimeError("Unknown rfkill block state.")
-        devices.append(_Device(identifier, soft == "unblocked", hard == "blocked"))
-    return _single(devices)
+        devices.append((name, _Device(identifier, soft == "unblocked", hard == "blocked")))
+    name, device = _single(devices)
+    if name != "nfc0":
+        raise RuntimeError("No supported nfc0 reader found.")
+    return device
 
 
 _QUERY = """

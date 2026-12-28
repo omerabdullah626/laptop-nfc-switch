@@ -101,6 +101,100 @@ def _check_status(data):
         raise ValueError("Invalid netlink status")
 
 
+# Linux NFC target attributes and maximum byte lengths (linux/nfc.h).
+_CARD_FIELDS = {5: ("atqa", 2), 6: ("sak", 1), 7: ("uid", 10),
+                8: ("sensb", 12), 9: ("sensf", 18), 26: ("dsfid", 1),
+                27: ("iso_uid", 8), 32: ("ats", 254)}
+_MAX_DATA = 1024
+
+
+def _read_card(raw, protocol, fields, stopped):
+    """Only fixed Type 2 READ and Type 4 NDEF selection/read operations."""
+    result = dict(fields, protocol=protocol, status="metadata", data="")
+    deadline = time.monotonic() + 1.5
+
+    def exchange(command):
+        remaining = deadline - time.monotonic()
+        if stopped.is_set() or remaining <= 0:
+            raise TimeoutError
+        raw.settimeout(min(remaining, 0.5))
+        raw.sendall(command)
+        packet = raw.recv(512)
+        # Linux NFC SOCK_SEQPACKET prefixes successful responses with zero.
+        if packet[:1] != b'\x00':
+            raise ValueError
+        return packet[1:]
+
+    def apdu(command):
+        response = exchange(command)
+        if response[-2:] != b'\x90\x00':
+            if response[-2:] in (b'\x69\x82', b'\x69\x85'):
+                raise PermissionError
+            raise ValueError
+        return response[:-2]
+
+    def binary(offset, size):
+        data = apdu(struct.pack(">BBHB", 0, 0xb0, offset, size))
+        if len(data) != size:
+            raise ValueError
+        return data
+
+    try:
+        if protocol == 2 and fields.get("sak", "00") == "00":
+            header = exchange(b'\x30\x00')
+            if len(header) != 16 or header[12] != 0xe1:
+                raise ValueError
+            if header[15] >> 4:
+                raise PermissionError
+            size = header[14] * 8
+            limit = min(size, 1008)
+            for offset in range(0, limit, 16):
+                block = exchange(bytes((0x30, 4 + offset // 4)))
+                if len(block) != 16:
+                    raise ValueError
+                result["data"] += block[:limit-offset].hex()
+        elif protocol in (4, 6):
+            apdu(bytes.fromhex("00 A4 04 00 07 D2760000850101 00"))
+            apdu(bytes.fromhex("00 A4 00 0C 02 E103"))
+            cc = binary(0, 15)
+            if cc[7:9] != b'\x04\x06' or cc[9:11] in (b'\x00\x00', b'\xff\xff'):
+                raise ValueError
+            if cc[13]:
+                raise PermissionError
+            chunk = min(240, int.from_bytes(cc[3:5], "big"))
+            if not chunk:
+                raise ValueError
+            apdu(bytes.fromhex("00 A4 00 0C 02") + cc[9:11])
+            size = int.from_bytes(binary(0, 2), "big")
+            limit = min(size, _MAX_DATA)
+            for offset in range(0, limit, chunk):
+                result["data"] += binary(2 + offset, min(chunk, limit-offset)).hex()
+        else:
+            return result
+        result["status"] = "partial" if size > limit else "ok"
+    except PermissionError:
+        result["status"] = "restricted"
+    except (OSError, ValueError):
+        result["status"] = "partial" if result["data"] else "unavailable"
+    return result
+
+
+def _parse_card(line):
+    card = json.loads(line)
+    limits = dict(_CARD_FIELDS.values(), data=_MAX_DATA)
+    if (not isinstance(card, dict) or type(card.get("protocol")) is not int
+            or card["protocol"] not in range(1, 8) or "data" not in card
+            or card.get("status") not in ("ok", "partial", "metadata", "restricted", "unavailable")):
+        raise ValueError
+    for key, value in card.items():
+        if key in ("protocol", "status"):
+            continue
+        if (key not in limits or not isinstance(value, str) or len(value) > limits[key]*2
+                or not re.fullmatch(r"(?:[0-9a-f]{2})*", value)):
+            raise ValueError
+    return card
+
+
 class _Stopped(Exception):
     """A request was cancelled by the monitor's owner."""
 
@@ -132,14 +226,19 @@ class _Netlink:
                 index = _number(_attrs(attrs, DEVICE_INDEX), DEVICE_INDEX)
                 self.events.append((cmd, index, None))
             elif cmd == TARGET_LOST:
-                fields = _attrs(attrs, DEVICE_NAME, TARGET_INDEX)
-                if DEVICE_NAME in fields and TARGET_INDEX in fields:
-                    self.events.append((cmd, bytes(fields[DEVICE_NAME]),
-                                        _number(fields, TARGET_INDEX)))
+                fields = _attrs(attrs, DEVICE_NAME, DEVICE_INDEX, TARGET_INDEX)
+                if TARGET_INDEX in fields:
+                    if DEVICE_NAME in fields:
+                        source = bytes(fields[DEVICE_NAME])
+                    elif DEVICE_INDEX in fields:
+                        source = _number(fields, DEVICE_INDEX)
+                    else:
+                        return family, seq, flags, body
+                    self.events.append((cmd, source, _number(fields, TARGET_INDEX)))
         return family, seq, flags, body
 
     def request(self, family, cmd, attrs, reply=None, *, target_protocols=None,
-                allow_stopped=False):
+                allow_stopped=False, card=None):
         self.seq += 1
         flags = NLM_F_REQUEST
         dumping = target_protocols is not None
@@ -181,14 +280,18 @@ class _Netlink:
                 if response == reply:
                     if not dumping:
                         return values
-                    # Validate the entire dump, keeping only two integers.
-                    fields = _attrs(values, TARGET_INDEX, PROTOCOLS)
+                    fields = _attrs(values, TARGET_INDEX, PROTOCOLS,
+                                    *(_CARD_FIELDS if card is not None else ()))
                     target = _number(fields, TARGET_INDEX)
                     common = _number(fields, PROTOCOLS) & target_protocols & NFC_PROTOCOL_MASK
                     saw_target = True
                     if common and selected is None:
                         protocol = (common & -common).bit_length() - 1
                         selected = target, protocol
+                        if card is not None:
+                            for key, (label, limit) in _CARD_FIELDS.items():
+                                if key in fields and 0 < len(fields[key]) <= limit:
+                                    card[label] = fields[key].hex()
                     # Attribute views also reference the unused UID bytes.
                     # Release the datagram before blocking for another part.
                     del fields, values, data, record
@@ -211,7 +314,7 @@ class _Netlink:
                     return group_id
         raise ValueError("NFC events group unavailable")
 
-    def monitor(self, name, index, emit):
+    def monitor(self, name, index, emit, reader=None):
         group = self.discover()
         if self.stopped.is_set():
             return
@@ -227,9 +330,11 @@ class _Netlink:
             raise ValueError("NFC device has no supported protocols")
         poll = device + _attr(PROTOCOLS, bytes(attrs[PROTOCOLS]))
         self.sock.setsockopt(SOL_NETLINK, NETLINK_ADD_MEMBERSHIP, group)
+        ready = False
         powered_here = False
         polling = False
         present = False
+        target = None
         last_found = 0.0
         try:
             try:
@@ -239,21 +344,44 @@ class _Netlink:
                 if exc.errno != errno.EALREADY:
                     raise
             while not self.stopped.is_set():
+                # Finish releasing any activated target before restarting discovery.
+                if reader is not None and reader.restart.is_set():
+                    reader.restart.clear()
+                    self.events.clear()
+                    present = ready = False
+                    target = None
                 try:
                     self.request(self.family, START_POLL, poll)
                 except _Stopped:
                     polling = None  # Closing this netlink socket cancels an uncertain start.
                     raise
                 polling = True
+                if reader is not None and not ready:
+                    emit("ready", {})
+                    ready = True
                 while not self.stopped.is_set():
-                    if not self.wait_event((TARGETS_FOUND, index, None), timeout=0.1):
-                        if present and time.monotonic() - last_found >= PRESENCE_QUIET_SECONDS:
+                    event = self.wait_event(index, wire_name, target, timeout=0.1)
+                    if (event != TARGETS_FOUND and reader is not None
+                            and reader.restart.is_set()):
+                        try:
+                            self.request(self.family, STOP_POLL, device)
+                        except OSError as exc:
+                            # A detection can end the poll before STOP_POLL arrives.
+                            if exc.errno != errno.EALREADY:
+                                raise
+                        polling = False
+                        break
+                    if event != TARGETS_FOUND:
+                        if present and (event == TARGET_LOST or
+                                        time.monotonic() - last_found >= PRESENCE_QUIET_SECONDS):
                             emit("lost", {"device_name": name, "device_index": index})
                             present = False
                         continue
                     polling = False  # TARGETS_FOUND ends the kernel poll.
+                    request_id = reader.pending if reader else None
+                    card = {} if request_id is not None else None
                     selection = self.request(self.family, GET_TARGET, device, GET_TARGET,
-                                             target_protocols=protocols)
+                                             target_protocols=protocols, card=card)
                     if selection is None:  # A tag left between TARGETS_FOUND and GET_TARGET.
                         if present:
                             emit("lost", {"device_name": name, "device_index": index})
@@ -268,6 +396,10 @@ class _Netlink:
                         with closing(socket.socket(AF_NFC, socket.SOCK_SEQPACKET,
                                                    NFC_SOCKPROTO_RAW)) as raw:
                             _connect_target(raw, index, target, protocol)
+                            if card is not None and reader.pending == request_id:
+                                result = _read_card(raw, protocol, card, self.stopped)
+                                reader.complete(request_id, result)
+                                del result, card
                     except OSError as exc:
                         gone_errors = {errno.ENODEV, errno.ENXIO, errno.ENOTCONN,
                                        getattr(errno, "EHOSTDOWN", -1)}
@@ -282,7 +414,7 @@ class _Netlink:
                     if not present or expired:
                         emit("found", {"device_name": name, "device_index": index})
                     present = True
-                    last_found = now
+                    last_found = time.monotonic()
                     # Releasing the raw socket deactivates this target. Restart
                     # polling; NCI drivers may not send TARGET_LOST on tag removal.
                     break
@@ -300,22 +432,25 @@ class _Netlink:
                 except OSError:
                     pass
 
-    def wait_event(self, expected, timeout=None):
-        deadline = time.monotonic() + timeout if timeout is not None else None
-        while not self.stopped.is_set():
-            if deadline is not None and time.monotonic() >= deadline:
-                return False
+    def wait_event(self, index, wire_name, target, timeout):
+        deadline = time.monotonic() + timeout
+        while not self.stopped.is_set() and time.monotonic() < deadline:
             if not self.events:
                 self.receive()
-            elif self.events.popleft() == expected:
-                return True
-        return False
+                continue
+            cmd, source, lost_target = self.events.popleft()
+            if cmd == TARGETS_FOUND and source == index:
+                return cmd
+            if cmd == TARGET_LOST and source in (index, wire_name) and lost_target == target:
+                return cmd
+        return None
 
 
 class NfcTagMonitor:
     """Listen for presence and balance NFC power-up only when needed."""
 
     def __init__(self, on_event, on_error=None, device_name="nfc0"):
+        self.reader = None
         self._emit = on_event
         self._error = on_error
         self._name = device_name
@@ -355,7 +490,7 @@ class NfcTagMonitor:
             with closing(socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, NETLINK_GENERIC)) as sock:
                 sock.bind((0, 0))
                 sock.settimeout(0.1)
-                _Netlink(sock, self._stopped).monitor(self._name, index, self._emit)
+                _Netlink(sock, self._stopped).monitor(self._name, index, self._emit, self.reader)
         except _Stopped:
             return
         except Exception as exc:
@@ -363,25 +498,50 @@ class NfcTagMonitor:
                 self._error(f"NFC monitor: {exc}")
 
 
-# A closed protocol shared by the writer and reader. No free-form fields.
+# Presence messages never contain card fields.
 _LINES = {event: json.dumps({"event": event}) + "\n"
-          for event in ("found", "lost", "error")}
+          for event in ("found", "lost", "error", "ready")}
 _EVENTS = {line.encode("ascii"): event for event, line in _LINES.items()}
 
 
+class _Reader:
+    """One outstanding scan. A newer command invalidates any in-flight read."""
+    def __init__(self):
+        self.pending = None
+        self.restart = threading.Event()
+        self.lock = threading.Lock()
+
+    def complete(self, request_id, result):
+        with self.lock:
+            if self.pending != request_id:
+                return
+            self.pending = None
+        print(str(request_id) + " " + json.dumps(result), flush=True)
+
+
 def run_helper():
-    """Only monitor nfc0. Any stdin activity, including parent EOF, means stop."""
+    """Only monitor nfc0. EOF stops the helper. No caller-supplied card commands."""
     def send(event, _info=None):
         print(_LINES[event], end="", flush=True)
 
     if select.select([sys.stdin], [], [], 0)[0]:
         return  # The app stopped while the authorization dialog was open.
     monitor = NfcTagMonitor(send, lambda _message: send("error"))
+    monitor.reader = _Reader()
+    sequence = 0
     try:
         monitor.start()
         while monitor.running:
             if select.select([sys.stdin], [], [], 0.1)[0]:
-                break
+                command = os.read(sys.stdin.fileno(), 1)
+                if command == b"F":
+                    monitor.reader.restart.set()
+                    continue
+                if command not in (b"R", b"C"):
+                    break
+                sequence += 1
+                with monitor.reader.lock:
+                    monitor.reader.pending = sequence if command == b"R" else None
     finally:
         monitor.stop()
 
@@ -435,6 +595,7 @@ class PkexecTagMonitor:
         self._error = on_error
         self._stopped = threading.Event()
         self._thread = None
+        self._sequence = 0
         self._process = None
         self._lock = threading.Lock()
 
@@ -460,6 +621,25 @@ class PkexecTagMonitor:
             message = "Cannot verify or launch NFC helper. Check file permissions and pkexec."
         if message and not self._stopped.is_set():
             self._error(message)
+
+    def restart_poll(self):
+        return self._control(b"F")
+
+    def scan(self, active):
+        return self._control(b"R" if active else b"C")
+
+    def _control(self, command):
+        with self._lock:
+            if self._stopped.is_set() or self._process is None:
+                return None
+            try:
+                os.write(self._process.stdin.fileno(), command)
+            except (ValueError, OSError):
+                return None
+            if command == b"F":
+                return True
+            self._sequence += 1
+            return self._sequence
 
     def _authorize(self):
         source = _SOURCE.read_bytes()
@@ -494,15 +674,20 @@ class PkexecTagMonitor:
         message = None
         try:
             while not self._stopped.is_set():
-                line = process.stdout.readline(128)
+                line = process.stdout.readline(4096)
                 if not line or self._stopped.is_set():
                     break
                 event = _EVENTS.get(line)
-                if event not in ("found", "lost"):
+                if line[:1].isdigit() and line.endswith(b"\n"):
+                    token, _, body = line.partition(b" ")
+                    self._emit("card", (int(token), _parse_card(body)))
+                    del body, line
+                    continue
+                if event not in ("found", "lost", "ready"):
                     message = "NFC tag monitoring failed. Check the reader and click Refresh."
                     break
                 self._emit(event, {})
-        except OSError:
+        except (OSError, ValueError, RecursionError):
             message = "Lost connection to the NFC monitor."
         finally:
             process.stdin.close()

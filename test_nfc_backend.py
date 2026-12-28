@@ -59,6 +59,7 @@ class BackendTests(unittest.TestCase):
 
     def test_linux_requires_both_identifiers(self):
         self.refused(result(OTHER), "No supported")
+        self.refused(result(ON.replace("nfc0", "nfc1")), "No supported")
 
     def test_linux_ambiguous(self):
         self.refused(result(ON + "9 nfc blocked unblocked nfc1"), "Multiple")

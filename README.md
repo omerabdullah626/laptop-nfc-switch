@@ -21,7 +21,7 @@ Reading status normally does not need elevation. Changing the radio state requir
 Run the desktop app as your normal user. Monitoring `nfc0` can require `CAP_NET_ADMIN`. With NFC on, the app uses `pkexec` and your desktop’s graphical polkit agent. Expect up to two prompts on first use or after a helper update.
 
 1. **Install or update.** The app checks the local `nfc_monitor.py` against `nfc_monitor.sha256`. If the installed copy is missing or outdated, it requests authorization for `/usr/bin/install` to copy a sealed snapshot from `/proc/self/fd/0` to `/usr/local/libexec/laptop-nfc-switch/nfc_monitor.py` as root:root with mode `0644`. This requires Linux memfd sealing and procfs. Editing the checkout during the prompt cannot change the snapshot.
-2. **Start monitoring.** Before each launch, the app verifies that the installed file is regular, that it and its parent directories are root-owned, free of symlinks and protected from group and other writes, and that its SHA-256 matches the local source. Unsafe paths or failed checks stop the launch. A matching installation skips the install prompt. The app requests authorization for `/usr/bin/python3 -I -S /usr/local/libexec/laptop-nfc-switch/nfc_monitor.py --monitor`. The helper powers up `nfc0` before polling, then powers it down on stop only if it powered it up. It accepts only `--monitor` and sends only `found`, `lost`, or `error` JSON events.
+2. **Start monitoring.** Before each launch, the app verifies that the installed file is regular, that it and its parent directories are root-owned, free of symlinks and protected from group and other writes, and that its SHA-256 matches the local source. Unsafe paths or failed checks stop the launch. A matching installation skips the install prompt. The app requests authorization for `/usr/bin/python3 -I -S /usr/local/libexec/laptop-nfc-switch/nfc_monitor.py --monitor`. The helper powers up `nfc0` before polling, then powers it down on stop only if it powered it up. It accepts only `--monitor`. The GUI can request or cancel one scan over the control pipe. The helper accepts no user-specified card commands.
 
 **Only approve expected prompts from a checkout you trust.** The local checksum detects changes to the helper alone. Anyone who can modify the checkout can also replace the checksum or the launcher. Review helper changes before updating the checksum. The app never asks root Python to run a project path and needs no permanent sudo rule or Python capabilities.
 
@@ -39,9 +39,17 @@ Windows may require **Run as administrator** to enable or disable the NFC device
 
 ## Tag alerts
 
-While the app is open and NFC is on, Linux monitors `nfc0`, re-arms polling after each detection, and plays the bundled chime once per continuous tag presence—not repeatedly while a tag is held in range. It treats 2 seconds without another detection as tag removal, so the next presentation can chime again. After 3 seconds, the found timestamp clears; if the tag is still in range, the UI says **Waiting for removal** rather than implying it is ready. Once removal is detected, it returns to **Listening**.
+With NFC on, the Linux monitor polls `nfc0` and chimes once per continuous detection. A matching removal event or two seconds without a detection re-arms the chime. **Tag found** clears after at most three seconds. **Listening** describes polling and does not indicate whether a card is physically present. Click **Refresh** to restart polling and re-arm the chime without another authorization prompt. An active card scan is left uninterrupted.
 
-The monitor receives NFC discovery metadata from the kernel and uses only the device/target indices and protocol needed to manage presence. It does not send APDUs, read card files or application payload, or save/display a UID. The kernel's raw discovery response may include other target attributes, which the app discards. Closing the app or switching NFC off stops monitoring.
+Normal monitoring sends presence alerts without card identifiers or content. Closing the app or switching NFC off stops monitoring.
+
+## Card reader (Linux)
+
+Turn on NFC, approve the helper prompts and open **Card reader**. Click **Read card** and hold one card steady against the reader. A card already in range can also be scanned. Each request reads once and times out after 20 seconds. **Clear**, leaving the tab, or stopping the monitor clears the results and cancels pending scans.
+
+The view shows the detected protocol and available public identifiers and discovery fields. Identifiers may change between taps. For compatible Type 2 tags, the reader checks the capability container and reads up to 1,008 bytes of user memory. For Type 4 cards it selects the standard NDEF application and reads up to 1,024 bytes of the NDEF message. It displays hexadecimal bytes and decodes common NDEF text and URI records. Links never open automatically.
+
+Protected content requires authorization. The reader does not authenticate, decrypt content, write to cards or save a scan history. Unsupported cards and cards without public NDEF data can still show discovery details. Card content reading has been tested with simulated responses only.
 
 ## Hardware tested and requirements
 
@@ -69,13 +77,13 @@ The NFC radio switch can target an identified Windows NFC/Proximity PnP device, 
 The backend and tag-monitor tests mock device discovery, netlink messages, and commands; they do not change radio state or start real polling:
 
 ```bash
-python3 -B -m unittest -v test_nfc_backend test_nfc_monitor test_app_notifications
+python3 -B -m unittest discover -v
 ```
 
 Python syntax check:
 
 ```bash
-python3 -B -m py_compile app.py nfc_backend.py nfc_monitor.py test_nfc_backend.py test_nfc_monitor.py test_app_notifications.py
+python3 -B -m py_compile *.py
 ```
 
 Windows device operations have mock-based tests, but still need validation on a Windows 11 machine with NFC hardware.

@@ -9,10 +9,12 @@ import shutil
 import subprocess
 import threading
 import tkinter as tk
-from tkinter import font as tkfont
+from tkinter import font as tkfont, ttk
+
+from card_view import format_card
 
 from nfc_backend import get_status, set_enabled
-from nfc_monitor import NfcTagMonitor, PkexecTagMonitor, PRESENCE_QUIET_SECONDS
+from nfc_monitor import NfcTagMonitor, PkexecTagMonitor
 
 ASSETS_DIR = Path(__file__).resolve().parent / "assets"
 APP_ICON_PNG = ASSETS_DIR / "nfc-switch-icon.png"
@@ -588,8 +590,12 @@ class NfcSettingsApp(tk.Tk):
 
         self.title("NFC Settings")
         self.configure(bg=THEME["bg"])
-        self.geometry("640x680")
-        self.minsize(520, 580)
+        # Desktop font scaling can differ from Tk's reported screen DPI.
+        scale = max(1, tkfont.Font(font=self._font(10)).metrics("linespace") / 17)
+        width = min(int(570 * scale + 95), self.winfo_screenwidth() - 40)
+        height = min(int(385 * scale + 255), self.winfo_screenheight() - 100)
+        self.geometry(f"{width}x{height}")
+        self.minsize(min(width, int(540 * scale)), min(height, int(350 * scale + 240)))
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.bind("<F5>", lambda _event: self.refresh())
 
@@ -704,7 +710,7 @@ class NfcSettingsApp(tk.Tk):
             highlightcolor=THEME["accent"],
             command=self.refresh,
         )
-        self._refresh_btn.pack(side=tk.RIGHT, anchor="s", pady=(6, 0))
+        self._refresh_btn.pack(before=title_col, side=tk.RIGHT, anchor="s", pady=(6, 0))
         self._refresh_btn.bind(
             "<Enter>",
             lambda _e: self._refresh_btn.configure(bg=THEME["btn_hover"])
@@ -749,7 +755,7 @@ class NfcSettingsApp(tk.Tk):
         self._toggle_subtitle.pack(fill=tk.X, pady=(2, 0))
 
         switch_col = tk.Frame(toggle_inner, bg=THEME["surface"])
-        switch_col.pack(side=tk.RIGHT, padx=(12, 0))
+        switch_col.pack(before=label_col, side=tk.RIGHT, padx=(12, 0))
 
         self._state_word = tk.Label(
             switch_col,
@@ -764,6 +770,17 @@ class NfcSettingsApp(tk.Tk):
 
         self._toggle = ToggleSwitch(switch_col, command=self._on_toggle_requested)
         self._toggle.pack(side=tk.LEFT)
+
+        tabs = self._tabs = ttk.Notebook(outer)
+        tabs.pack(fill=tk.BOTH, expand=True)
+        settings = tk.Frame(tabs, bg=THEME["bg"], pady=6)
+        reader = tk.Frame(tabs, bg=THEME["surface"], padx=16, pady=16)
+        tabs.add(settings, text="  Overview  ")
+        tabs.add(reader, text="  Card reader  ")
+        self._build_reader(reader)
+        tabs.bind("<<NotebookTabChanged>>",
+                  lambda _event: self._clear_card() if tabs.select() != str(reader) else None)
+        outer = settings
 
         # Device details & live status card
         details_card = self._make_card(outer)
@@ -902,8 +919,8 @@ class NfcSettingsApp(tk.Tk):
         self._tag_status_message.pack(fill=tk.X, pady=(2, 0))
 
         # Permission guidance card
-        self._guidance_card = self._make_card(outer)
-        self._guidance_card.pack(fill=tk.BOTH, expand=True)
+        self._guidance_card = self._make_card(tabs)
+        tabs.add(self._guidance_card, text="  Help  ")
 
         self._guidance_inner = tk.Frame(
             self._guidance_card, bg=THEME["surface"], padx=16, pady=14
@@ -951,6 +968,95 @@ class NfcSettingsApp(tk.Tk):
             self._guidance_body,
         )
         outer.bind("<Configure>", self._on_resize)
+
+    def _build_reader(self, page):
+        self._scan_id = None
+        self._scan_timer = None
+        self._scan_note = ""
+        controls = tk.Frame(page, bg=THEME["surface"])
+        controls.pack(fill=tk.X)
+        self._read_btn = tk.Button(
+            controls, text="Read card", command=self._toggle_scan, font=self._font(10, "bold"),
+            bg=THEME["accent"], fg="white", activebackground=THEME["accent_hover"],
+            activeforeground="white", relief="flat", padx=16, pady=7, cursor="hand2")
+        self._read_btn.pack(side=tk.LEFT)
+        tk.Button(controls, text="Clear", command=self._clear_card, relief="flat",
+                  font=self._font(10), bg=THEME["bg"], padx=12, pady=7,
+                  cursor="hand2").pack(side=tk.RIGHT)
+        self._scan_status = tk.Label(page, anchor="w", justify="left", wraplength=410,
+                                     font=self._font(10), bg=THEME["surface"], fg=THEME["accent"])
+        self._scan_status.pack(fill=tk.X, pady=12)
+        page.bind("<Configure>", lambda e: self._scan_status.configure(
+            wraplength=max(200, e.width - 40)))
+        tk.Label(page, text="Read only  ·  Results clear when you leave this tab.",
+                 anchor="w", bg=THEME["surface"], fg=THEME["text_secondary"],
+                 font=self._font(9)).pack(side=tk.BOTTOM, fill=tk.X, pady=(10, 0))
+        from tkinter.scrolledtext import ScrolledText
+        self._output = ScrolledText(page, width=1, height=1, wrap="word", state="disabled",
+                                    bg=THEME["info_bg"], fg=THEME["text"], relief="flat",
+                                    padx=12, pady=12, spacing1=3, font="TkFixedFont")
+        self._output.pack(fill=tk.BOTH, expand=True)
+        self._render_reader()
+
+    def _render_reader(self):
+        ready = False
+        if self._system != "Linux":
+            note = "Card reading requires a Linux NFC reader."
+        elif not self._status["available"]:
+            note = self._status["message"]
+        elif not self._status["enabled"]:
+            note = "Turn NFC on above to read a card."
+        elif self._monitor_error:
+            note = self._monitor_error
+        elif self._tag_state in ("starting", "idle"):
+            note = "Starting the reader… Approve any NFC prompts."
+        else:
+            ready = True
+            note = self._scan_note or "Select Read card, then hold one card against the reader."
+        self._scan_status.configure(text=note)
+        self._read_btn.configure(text="Cancel" if self._scan_id else "Read card",
+                                 state="normal" if ready else "disabled")
+
+    def _clear_card(self):
+        if self._scan_id and self._monitor:
+            self._monitor.scan(False)
+        if self._scan_timer:
+            self.after_cancel(self._scan_timer)
+        self._scan_timer = self._scan_id = None
+        self._scan_note = ""
+        self._output.configure(state="normal")
+        self._output.delete("1.0", "end")
+        self._output.configure(state="disabled")
+        self._render_reader()
+
+    def _toggle_scan(self):
+        cancel = self._scan_id is not None
+        self._clear_card()
+        if cancel or not self._monitor:
+            return
+        self._scan_id = self._monitor.scan(True)
+        if self._scan_id:
+            self._scan_note = "Hold one card steady against the reader…"
+            self._scan_timer = self.after(20000, self._scan_timeout)
+        else:
+            self._scan_note = "Reader unavailable. Click Refresh to retry."
+        self._render_reader()
+
+    def _scan_timeout(self):
+        self._clear_card()
+        self._scan_note = "No card read in 20 seconds. Try repositioning the card."
+        self._render_reader()
+
+    def _show_card(self, monitor_id, token, card):
+        if monitor_id != self._monitor_id or token != self._scan_id or self._closing:
+            return
+        self.after_cancel(self._scan_timer)
+        self._scan_timer = self._scan_id = None
+        self._scan_note = datetime.now().strftime("Last scan at %H:%M:%S")
+        self._output.configure(state="normal")
+        self._output.insert("1.0", format_card(card))
+        self._output.configure(state="disabled")
+        self._render_reader()
 
     def _add_detail_row(self, parent, row_index, icon_kind, label_text, is_last=False):
         pad_bottom = 0 if is_last else 6
@@ -1068,6 +1174,7 @@ class NfcSettingsApp(tk.Tk):
                 pass
 
     def _stop_tag_monitor(self):
+        self._clear_card()
         self._cancel_tag_status_reset()
         self._monitor_id += 1
         monitor = self._monitor
@@ -1085,7 +1192,9 @@ class NfcSettingsApp(tk.Tk):
         monitor_id = self._monitor_id
 
         def on_event(event, _info=None):
-            # Do not inspect, store, or log tag UID or payload.
+            if event == "card":
+                self._queue.put(("card", monitor_id, *_info))
+                return
             self._queue.put(("monitor_event", monitor_id, event))
 
         def on_error(message):
@@ -1114,7 +1223,7 @@ class NfcSettingsApp(tk.Tk):
 
         self._monitor = monitor
         self._monitor_error = ""
-        self._tag_state = "watching"
+        self._tag_state = "starting"
         self._tag_time = None
         self._render_tag_status()
         self._ensure_queue_polling()
@@ -1138,6 +1247,12 @@ class NfcSettingsApp(tk.Tk):
     def _handle_monitor_event(self, monitor_id, event):
         if monitor_id != self._monitor_id or self._closing:
             return
+        if event == "ready":
+            self._cancel_tag_status_reset()
+            self._tag_time = None
+            self._tag_state = "watching"
+            self._render_tag_status()
+            return
         if event not in ("found", "lost"):
             return
         self._cancel_tag_status_reset()
@@ -1158,7 +1273,7 @@ class NfcSettingsApp(tk.Tk):
                     or self._tag_state != "found"):
                 return
             self._tag_reset_job = None
-            self._tag_state = "present"
+            self._tag_state = "watching"
             self._tag_time = None
             self._render_tag_status()
 
@@ -1178,6 +1293,7 @@ class NfcSettingsApp(tk.Tk):
         self._render_tag_status()
 
     def _render_tag_status(self):
+        self._render_reader()
         available = self._status["available"]
         enabled = self._status["enabled"]
 
@@ -1206,6 +1322,13 @@ class NfcSettingsApp(tk.Tk):
                 THEME["text_secondary"],
                 "idle",
             )
+        elif self._tag_state in ("starting", "idle"):
+            self._tag_row_icon.set_color(THEME["accent"])
+            self._tag_monitor_value.configure(text="Starting…", fg=THEME["accent"])
+            self._tag_status_title.configure(text="Starting NFC monitor")
+            self._tag_status_message.configure(text="Waiting for reader setup and authorization.")
+            self._set_tag_banner_palette(THEME["info_bg"], THEME["info_border"],
+                                         THEME["accent"], THEME["text"], "idle")
         elif self._tag_state == "found":
             stamp = f" ({self._tag_time})" if self._tag_time else ""
             at_stamp = f" at {self._tag_time}" if self._tag_time else ""
@@ -1217,31 +1340,6 @@ class NfcSettingsApp(tk.Tk):
             )
             self._set_tag_banner_palette(
                 THEME["ok_bg"], THEME["ok_border"], THEME["ok"], THEME["ok"], "found"
-            )
-        elif self._tag_state == "present":
-            self._tag_row_icon.set_color(THEME["warn"])
-            self._tag_monitor_value.configure(text="Waiting for removal", fg=THEME["warn"])
-            self._tag_status_title.configure(text="Tag still in range")
-            self._tag_status_message.configure(
-                text=(
-                    "Lift the tag and keep it away for "
-                    f"{PRESENCE_QUIET_SECONDS:g} seconds to arm the next tap."
-                )
-            )
-            self._set_tag_banner_palette(
-                THEME["warn_bg"], THEME["warn_border"], THEME["warn"], THEME["warn"], "present"
-            )
-        elif self._tag_state == "lost":
-            stamp = f" ({self._tag_time})" if self._tag_time else ""
-            at_stamp = f" at {self._tag_time}" if self._tag_time else ""
-            self._tag_row_icon.set_color(THEME["accent"])
-            self._tag_monitor_value.configure(text=f"Tag lost{stamp}", fg=THEME["text"])
-            self._tag_status_title.configure(text="Tag lost")
-            self._tag_status_message.configure(
-                text=f"The NFC tag left range{at_stamp}. Listening for the next tag."
-            )
-            self._set_tag_banner_palette(
-                THEME["info_bg"], THEME["info_border"], THEME["accent"], THEME["text"], "lost"
             )
         else:
             self._tag_row_icon.set_color(THEME["accent"])
@@ -1264,6 +1362,13 @@ class NfcSettingsApp(tk.Tk):
             return
         self._monitor_failed = False
         self._monitor_error = ""
+        if (self._system == "Linux" and self._monitor is not None
+                and self._tag_state in ("watching", "found") and self._scan_id is None):
+            if self._monitor.restart_poll():
+                self._cancel_tag_status_reset()
+                self._tag_state = "starting"
+                self._tag_time = None
+                self._render_tag_status()
         self._start_worker("refresh", get_status, None, "Checking NFC hardware status...")
 
     def _on_toggle_requested(self, target_enabled):
@@ -1332,6 +1437,8 @@ class NfcSettingsApp(tk.Tk):
 
                 self._render_status(animate=True)
                 self._sync_tag_monitor()
+            elif msg_type == "card":
+                self._show_card(*item[1:])
             elif msg_type == "monitor_event":
                 _, monitor_id, event = item
                 self._handle_monitor_event(monitor_id, event)
@@ -1342,7 +1449,7 @@ class NfcSettingsApp(tk.Tk):
         if not self._closing and (
             self._busy or self._monitor is not None or not self._queue.empty()
         ):
-            self._poll_job = self.after(50, self._poll_queue)
+            self._ensure_queue_polling()
 
     def _render_status(self, animate=True):
         available = self._status["available"]

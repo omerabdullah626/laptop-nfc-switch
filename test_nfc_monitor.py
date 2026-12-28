@@ -209,6 +209,51 @@ class MonitorTests(unittest.TestCase):
         self.assertEqual([request[1] for request in self.sock.requests], [3, 1, 2, 6, 7])
         self.assertTrue(self.sock.device_is_up)
 
+    def test_requested_scan_uses_held_target_without_second_chime(self):
+        reader = self.monitor.reader = nfc_monitor._Reader()
+        self.sock.start_events = [found()]
+        target = TARGET + attr(6, b"\x08")
+        self.sock.dump = lambda seq: [message(8, target, seq, flags=2), done(seq)]
+        with patch("builtins.print") as output:
+            self.monitor.start()
+            self.assertEqual(self.events.get(timeout=1), ("ready", {}))
+            self.assertEqual(self.events.get(timeout=1), ("found", DETAIL))
+            self.assertTrue(self.sock.second_started.wait(1))
+            output.assert_not_called()
+            reader.pending = 1
+            self.sock.inbox.put((found(), (0, 0)))
+            self.assertTrue(self.sock.third_started.wait(1))
+            self.monitor.stop()
+            self.assertTrue(self.events.empty())
+            output.assert_called_once()
+            line = output.call_args.args[0]
+            self.assertTrue(line.startswith("1 "))
+            self.assertEqual(nfc_monitor._parse_card(line[2:])["uid"], b"secret".hex())
+
+    def test_matching_removal_rearms_immediately(self):
+        self.sock.start_events = [found()]
+        self.monitor.start()
+        self.assertEqual(self.events.get(timeout=1), ("found", DETAIL))
+        self.assertTrue(self.sock.second_started.wait(1))
+        for removal in (lost(), message(12, INDEX + number(4, 99))):
+            self.sock.inbox.put((removal, (0, 0)))
+            self.assertEqual(self.events.get(timeout=1), ("lost", DETAIL))
+            self.sock.inbox.put((found(), (0, 0)))
+            self.assertEqual(self.events.get(timeout=1), ("found", DETAIL))
+
+    def test_refresh_restarts_poll_and_rearms_chime(self):
+        reader = self.monitor.reader = nfc_monitor._Reader()
+        self.sock.start_events = [found()]
+        self.monitor.start()
+        self.assertEqual(self.events.get(timeout=1), ("ready", {}))
+        self.assertEqual(self.events.get(timeout=1), ("found", DETAIL))
+        self.assertTrue(self.sock.second_started.wait(1))
+        reader.restart.set()
+        self.assertEqual(self.events.get(timeout=1), ("ready", {}))
+        self.assertEqual([r[1] for r in self.sock.requests[-2:]], [7, 6])
+        self.sock.inbox.put((found(), (0, 0)))
+        self.assertEqual(self.events.get(timeout=1), ("found", DETAIL))
+
     def test_rearmed_poll_detects_next_tap_after_quiet(self):
         self.sock.start_events = [found()]
         with patch.object(nfc_monitor, "PRESENCE_QUIET_SECONDS", 0.05):
@@ -270,7 +315,7 @@ class MonitorTests(unittest.TestCase):
         self.assertTrue(self.targets[0].closed)
         self.sock.inbox.put((lost(), (123, 0)))
         self.sock.inbox.put((lost(b"nfc20") + lost(target=98) +
-                             message(12, INDEX + number(4, 99)), (0, 0)))
+                             message(12, INDEX + number(4, 98)), (0, 0)))
         self.assertFalse(self.sock.third_started.wait(0.1))
         self.monitor.stop()
         self.assertTrue(self.sock.closed.is_set())
@@ -291,6 +336,7 @@ class MonitorTests(unittest.TestCase):
         self.sock.inbox.put((lost() + packet(3, 5, b"", 2), (0, 0)))
         self.assertEqual(self.events.get(timeout=1), ("found", DETAIL))
         self.assertTrue(self.sock.second_started.wait(1))
+        self.assertEqual(self.events.get(timeout=1), ("lost", DETAIL))
         self.assertTrue(self.events.empty())
         self.monitor.stop()
         self.assertEqual(self.errors, [])

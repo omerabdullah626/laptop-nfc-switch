@@ -22,7 +22,7 @@ class NotificationPolicyTests(unittest.TestCase):
                 app.NfcSettingsApp._stop_tag_monitor(ui)
                 selected.return_value.stop.assert_called_once()
 
-    def test_found_status_changes_to_waiting_for_removal(self):
+    def test_found_expires_without_a_removal_event(self):
         ui = Mock(_monitor_id=4, _closing=False, _status={"enabled": True},
                   _tag_state="watching", _tag_time=None, _monitor_error="",
                   _tag_reset_job=None, _tag_reset_token=0)
@@ -31,7 +31,7 @@ class NotificationPolicyTests(unittest.TestCase):
 
         reset()
 
-        self.assertEqual(ui._tag_state, "present")
+        self.assertEqual(ui._tag_state, "watching")
         self.assertIsNone(ui._tag_time)
         ui._render_tag_status.assert_called()
 
