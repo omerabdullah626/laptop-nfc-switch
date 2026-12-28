@@ -7,6 +7,7 @@ import io
 import os
 import queue
 import socket
+import select
 import struct
 import subprocess
 import threading
@@ -15,6 +16,7 @@ import weakref
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+import nfc_launcher
 import nfc_monitor
 from nfc_monitor import NfcTagMonitor
 
@@ -470,6 +472,49 @@ class MonitorTests(unittest.TestCase):
         self.assertIn("unsupported", reported.get(timeout=1))
 
 
+class ControlTests(unittest.TestCase):
+    def test_held_tag_pause_is_interruptible(self):
+        read_fd, write_fd = os.pipe()
+        self.addCleanup(os.close, read_fd)
+        self.addCleanup(os.close, write_fd)
+        reader = nfc_monitor._Reader(read_fd)
+        with patch("select.select", return_value=([], [], [])) as wait:
+            reader.pause_before_repoll()
+            wait.assert_called_once_with([read_fd], [], [], nfc_monitor.HELD_TAG_INTERVAL)
+        os.write(write_fd, b"R")
+        reader.pause_before_repoll()
+        self.assertEqual(reader.pending, 1)
+        with patch("select.select") as wait:
+            reader.pause_before_repoll()
+            wait.assert_not_called()
+
+    def test_removal_wait_has_a_deadline(self):
+        reader = nfc_monitor._Reader(0)
+        link = nfc_monitor._Netlink(Mock(), threading.Event())
+        with patch("time.monotonic", return_value=10), patch(
+                "select.select", return_value=([], [], [])) as wait:
+            self.assertIsNone(link.wait_event(0, b"nfc0", 7, reader, 12))
+            wait.assert_called_once_with([link.sock, 0], [], [], 2)
+
+    def test_idle_wait_wakes_on_controls_and_eof(self):
+        read_fd, write_fd = os.pipe()
+        self.addCleanup(os.close, read_fd)
+        reader = nfc_monitor._Reader(read_fd)
+        sock, peer = socket.socketpair()
+        with sock, peer:
+            link = nfc_monitor._Netlink(sock, threading.Event())
+            os.write(write_fd, b"RCRF")
+            os.close(write_fd)
+            with patch("select.select", wraps=select.select) as wait:
+                link.wait_event(0, b"nfc0", None, reader, None)
+                wait.assert_called_once_with([sock, read_fd], [], [], None)
+            self.assertEqual(reader.pending, 3)
+            self.assertTrue(reader.restart.is_set())
+            reader.restart.clear()
+            with self.assertRaises(nfc_monitor._Stopped):
+                link.wait_event(0, b"nfc0", None, reader, None)
+
+
 class HelperTests(unittest.TestCase):
     @patch("nfc_monitor.NfcTagMonitor")
     def test_helper_only_emits_presence_and_sanitized_error(self, monitor):
@@ -479,24 +524,22 @@ class HelperTests(unittest.TestCase):
             event("lost", {"data": "secret"})
             error("secret")
 
-        monitor.return_value.start.side_effect = start
-        monitor.return_value.running = False
+        monitor.return_value.run.side_effect = start
         with patch("select.select", return_value=([], [], [])), patch("sys.stdout", io.StringIO()) as out:
             nfc_monitor.run_helper()
         self.assertEqual(out.getvalue().splitlines(),
                          ['{"event": "found"}', '{"event": "lost"}', '{"event": "error"}'])
-        monitor.return_value.stop.assert_called_once()
+        monitor.return_value.run.assert_called_once()
 
     @patch("nfc_monitor.NfcTagMonitor")
     def test_control_pipe_closed_before_or_after_auth(self, monitor):
         eof = ([object()], [], [])
         with patch("select.select", return_value=eof):
             nfc_monitor.run_helper()
-        monitor.return_value.start.assert_not_called()
+        monitor.return_value.run.assert_not_called()
         with patch("select.select", side_effect=[([], [], []), eof]):
             nfc_monitor.run_helper()
-        monitor.return_value.start.assert_called_once()
-        monitor.return_value.stop.assert_called_once()
+        monitor.return_value.run.assert_called_once()
 
     run_command = ["/usr/bin/pkexec", "--disable-internal-agent", "/usr/bin/python3",
                    "-I", "-S", "/proc/self/fd/2", "--monitor"]
@@ -510,7 +553,7 @@ class HelperTests(unittest.TestCase):
         self.proc.wait.return_value = 127
         self.events = []
         self.errors = queue.Queue()
-        self.monitor = nfc_monitor.PkexecTagMonitor(
+        self.monitor = nfc_launcher.PkexecTagMonitor(
             lambda event, info: self.events.append((event, info)), self.errors.put)
         self.addCleanup(self.monitor.stop)
 
@@ -600,7 +643,7 @@ class SnapshotTests(unittest.TestCase):
     def test_isolated_interpreter_uses_snapshot_and_exits_on_closed_control_pipe(self):
         # Exercise the actual command without pkexec or hardware. EOF exits
         # run_helper before it opens an NFC socket.
-        with nfc_monitor._sealed_helper(Path(nfc_monitor.__file__).read_bytes()) as script:
+        with nfc_launcher._sealed_helper(Path(nfc_monitor.__file__).read_bytes()) as script:
             result = subprocess.run(HelperTests.run_command[2:], stdin=subprocess.DEVNULL,
                                     stdout=subprocess.PIPE, stderr=script, timeout=5)
         self.assertEqual(result.returncode, 0)

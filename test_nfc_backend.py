@@ -128,6 +128,7 @@ class BackendTests(unittest.TestCase):
         self.assertIn("-NonInteractive", query)
         self.assertNotIn(INSTANCE, query[-1])
         self.assertIn("Present = TRUE", query[-1])
+        self.assertIn("PNPClass = 'Proximity'", query[-1])
 
     def test_windows_excludes_unrelated_devices(self):
         self.system.return_value = "Windows"

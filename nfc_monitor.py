@@ -1,21 +1,17 @@
-"""Opt-in Linux NFC presence notifications. Callbacks run on the worker thread."""
+"""Standalone Linux NFC helper. Only standard library imports work under python -I -S."""
 
-import ctypes
 import errno
-import hashlib
 import json
 import os
 import re
 import select
 import socket
 import struct
-import subprocess
 import sys
 import threading
 import time
 from collections import deque
-from contextlib import closing, contextmanager
-from pathlib import Path
+from contextlib import closing
 
 
 # linux/{netlink,genetlink,nfc}.h. Wire integers are native endian.
@@ -32,6 +28,7 @@ AF_NFC = getattr(socket, "AF_NFC", 39)
 NFC_SOCKPROTO_RAW = 0
 NFC_PROTOCOL_MASK = 0xfe  # Linux NFC protocol numbers 1 through 7
 PRESENCE_QUIET_SECONDS = 2.0
+HELD_TAG_INTERVAL = 0.25
 _HEADER = struct.Struct("=IHHII")
 _ATTR = struct.Struct("=HH")
 
@@ -78,6 +75,8 @@ def _generic(data):
 
 
 def _connect_target(sock, device, target, protocol):
+    import ctypes
+
     # Python sockets lack a sockaddr_nfc address converter. Linux lays out
     # the family followed by two padding bytes and three native u32 fields.
     address = struct.pack("=H2xIII", AF_NFC, device, target, protocol)
@@ -110,6 +109,7 @@ _MAX_DATA = 1024
 def _read_card(raw, protocol, fields, stopped):
     """Only fixed Type 2 READ and Type 4 NDEF selection/read operations."""
     result = dict(fields, protocol=protocol, status="metadata", data="")
+    data = bytearray()
     deadline = time.monotonic() + 1.5
 
     def exchange(command):
@@ -151,7 +151,7 @@ def _read_card(raw, protocol, fields, stopped):
                 block = exchange(bytes((0x30, 4 + offset // 4)))
                 if len(block) != 16:
                     raise ValueError
-                result["data"] += block[:limit-offset].hex()
+                data.extend(block[:limit - offset])
         elif protocol in (4, 6):
             apdu(bytes.fromhex("00 A4 04 00 07 D2760000850101 00"))
             apdu(bytes.fromhex("00 A4 00 0C 02 E103"))
@@ -167,14 +167,15 @@ def _read_card(raw, protocol, fields, stopped):
             size = int.from_bytes(binary(0, 2), "big")
             limit = min(size, _MAX_DATA)
             for offset in range(0, limit, chunk):
-                result["data"] += binary(2 + offset, min(chunk, limit-offset)).hex()
+                data.extend(binary(2 + offset, min(chunk, limit - offset)))
         else:
             return result
         result["status"] = "partial" if size > limit else "ok"
     except PermissionError:
         result["status"] = "restricted"
     except (OSError, ValueError):
-        result["status"] = "partial" if result["data"] else "unavailable"
+        result["status"] = "partial" if data else "unavailable"
+    result["data"] = data.hex()
     return result
 
 
@@ -343,6 +344,10 @@ class _Netlink:
                 if exc.errno != errno.EALREADY:
                     raise
             while not self.stopped.is_set():
+                # Bound repeat activations while a tag is held. A scan or stop
+                # command interrupts the pause. The first detection has no delay.
+                if present and reader is not None:
+                    reader.pause_before_repoll()
                 # Finish releasing any activated target before restarting discovery.
                 if reader is not None and reader.restart.is_set():
                     reader.restart.clear()
@@ -359,7 +364,8 @@ class _Netlink:
                     emit("ready", {})
                     ready = True
                 while not self.stopped.is_set():
-                    event = self.wait_event(index, wire_name, target, timeout=0.1)
+                    deadline = last_found + PRESENCE_QUIET_SECONDS if present else None
+                    event = self.wait_event(index, wire_name, target, reader, deadline)
                     if (event != TARGETS_FOUND and reader is not None
                             and reader.restart.is_set()):
                         try:
@@ -431,17 +437,29 @@ class _Netlink:
                 except OSError:
                     pass
 
-    def wait_event(self, index, wire_name, target, timeout):
-        deadline = time.monotonic() + timeout
-        while not self.stopped.is_set() and time.monotonic() < deadline:
-            if not self.events:
-                self.receive()
+    def wait_event(self, index, wire_name, target, reader, deadline):
+        """Wait indefinitely when idle. A detected tag adds one removal deadline."""
+        while not self.stopped.is_set():
+            if self.events:
+                cmd, source, lost_target = self.events.popleft()
+                if cmd == TARGETS_FOUND and source == index:
+                    return cmd
+                if cmd == TARGET_LOST and source in (index, wire_name) and lost_target == target:
+                    return cmd
                 continue
-            cmd, source, lost_target = self.events.popleft()
-            if cmd == TARGETS_FOUND and source == index:
-                return cmd
-            if cmd == TARGET_LOST and source in (index, wire_name) and lost_target == target:
-                return cmd
+            if reader and reader.restart.is_set():
+                return None
+            timeout = None if deadline is None else deadline - time.monotonic()
+            if timeout is not None and timeout <= 0:
+                return None
+            if not self.pending and reader and reader.control is not None:
+                ready, _, _ = select.select([self.sock, reader.control], [], [], timeout)
+                if not ready:
+                    return None
+                if reader.control in ready:
+                    reader.handle_commands()
+                    continue
+            self.receive()
         return None
 
 
@@ -467,7 +485,7 @@ class NfcTagMonitor:
             if self._thread is not None and self._thread.is_alive():
                 return
             self._stopped.clear()
-            self._thread = threading.Thread(target=self._run, name="NFC monitor", daemon=True)
+            self._thread = threading.Thread(target=self.run, name="NFC monitor", daemon=True)
             self._thread.start()
 
     def stop(self):
@@ -477,7 +495,8 @@ class NfcTagMonitor:
         if thread is not None and thread is not threading.current_thread():
             thread.join()
 
-    def _run(self):
+    def run(self):
+        """Run inline in the helper, or on a thread when started by start()."""
         try:
             if not hasattr(socket, "AF_NETLINK"):
                 raise RuntimeError("Linux netlink is unavailable")
@@ -505,16 +524,34 @@ _EVENTS = {line.encode("ascii"): event for event, line in _LINES.items()}
 
 class _Reader:
     """One outstanding scan. A newer command invalidates any in-flight read."""
-    def __init__(self):
+    def __init__(self, control=None):
+        self.control = control
+        self.sequence = 0
         self.pending = None
         self.restart = threading.Event()
-        self.lock = threading.Lock()
+
+    def pause_before_repoll(self):
+        if self.control is not None and self.pending is None:
+            if select.select([self.control], [], [], HELD_TAG_INTERVAL)[0]:
+                self.handle_commands()
+
+    def handle_commands(self):
+        commands = os.read(self.control, 256)
+        if not commands:
+            raise _Stopped
+        for command in commands:
+            if command == ord("F"):
+                self.restart.set()
+            elif command in b"RC":
+                self.sequence += 1
+                self.pending = self.sequence if command == ord("R") else None
+            else:
+                raise _Stopped
 
     def complete(self, request_id, result):
-        with self.lock:
-            if self.pending != request_id:
-                return
-            self.pending = None
+        if self.pending != request_id:
+            return
+        self.pending = None
         print(str(request_id) + " " + json.dumps(result), flush=True)
 
 
@@ -526,152 +563,8 @@ def run_helper():
     if select.select([sys.stdin], [], [], 0)[0]:
         return  # The app stopped while the authorization dialog was open.
     monitor = NfcTagMonitor(send, lambda _message: send("error"))
-    monitor.reader = _Reader()
-    sequence = 0
-    try:
-        monitor.start()
-        while monitor.running:
-            if select.select([sys.stdin], [], [], 0.1)[0]:
-                command = os.read(sys.stdin.fileno(), 1)
-                if command == b"F":
-                    monitor.reader.restart.set()
-                    continue
-                if command not in (b"R", b"C"):
-                    break
-                sequence += 1
-                with monitor.reader.lock:
-                    monitor.reader.pending = sequence if command == b"R" else None
-    finally:
-        monitor.stop()
-
-
-_SOURCE = Path(__file__).resolve()
-_PKEXEC = ["/usr/bin/pkexec", "--disable-internal-agent"]
-
-
-@contextmanager
-def _sealed_helper(source):
-    """Freeze the verified bytes before opening the authorization dialog."""
-    import fcntl
-
-    if not hasattr(os, "memfd_create") or not hasattr(os, "MFD_ALLOW_SEALING"):
-        raise OSError("Sealed helper source unavailable")
-    with os.fdopen(os.memfd_create("nfc_monitor.py", os.MFD_ALLOW_SEALING), "w+b") as snapshot:
-        snapshot.write(source)
-        snapshot.seek(0)
-        # linux/fcntl.h values for Python builds missing the seal constants.
-        add_seals = getattr(fcntl, "F_ADD_SEALS", 1024 + 9)
-        # F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL
-        fcntl.fcntl(snapshot, add_seals, 0x0f)
-        if snapshot.read() != source:
-            raise OSError("NFC helper snapshot verification failed")
-        snapshot.seek(0)
-        yield snapshot
-
-
-class PkexecTagMonitor:
-    """Launch the sealed monitor with a single polkit authorization."""
-
-    def __init__(self, on_event, on_error, device_name="nfc0"):
-        if device_name != "nfc0":
-            raise ValueError("The polling helper only supports nfc0.")
-        self._emit = on_event
-        self._error = on_error
-        self._stopped = threading.Event()
-        self._thread = None
-        self._sequence = 0
-        self._process = None
-        self._lock = threading.Lock()
-
-    def start(self):
-        if self._thread is not None:
-            return
-        self._thread = threading.Thread(target=self._run, name="NFC helper", daemon=True)
-        self._thread.start()
-
-    def stop(self):
-        with self._lock:
-            self._stopped.set()
-            if self._process is not None:
-                self._process.stdin.close()
-        if self._thread is not None and self._thread is not threading.current_thread():
-            # Polkit may still be awaiting a decision. Leave the worker to reap it.
-            self._thread.join(timeout=0.5)
-
-    def _run(self):
-        try:
-            message = self._authorize()
-        except (OSError, UnicodeError, ImportError):
-            message = "Cannot verify or launch NFC helper. Check file permissions and pkexec."
-        if message and not self._stopped.is_set():
-            self._error(message)
-
-    def restart_poll(self):
-        return self._control(b"F")
-
-    def scan(self, active):
-        return self._control(b"R" if active else b"C")
-
-    def _control(self, command):
-        with self._lock:
-            if self._stopped.is_set() or self._process is None:
-                return None
-            try:
-                os.write(self._process.stdin.fileno(), command)
-            except (ValueError, OSError):
-                return None
-            if command == b"F":
-                return True
-            self._sequence += 1
-            return self._sequence
-
-    def _authorize(self):
-        source = _SOURCE.read_bytes()
-        digest = hashlib.sha256(source).hexdigest()
-        if digest != _SOURCE.with_suffix(".sha256").read_text(encoding="ascii").strip():
-            return "NFC helper differs from the reviewed version. Check your installation."
-        # pkexec closes descriptors above 2. Keep stdin/stdout for the control
-        # and event pipes. The previously discarded stderr slot holds the sealed
-        # script, so diagnostics cannot modify it. No checkout path runs as root.
-        command = [*_PKEXEC, "/usr/bin/python3", "-I", "-S", "/proc/self/fd/2", "--monitor"]
-        with _sealed_helper(source) as snapshot, self._lock:
-            if self._stopped.is_set():
-                return
-            self._process = subprocess.Popen(
-                command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=snapshot)
-        self._read()
-
-    def _read(self):
-        process = self._process
-        message = None
-        try:
-            while not self._stopped.is_set():
-                line = process.stdout.readline(4096)
-                if not line or self._stopped.is_set():
-                    break
-                event = _EVENTS.get(line)
-                if line[:1].isdigit() and line.endswith(b"\n"):
-                    token, _, body = line.partition(b" ")
-                    self._emit("card", (int(token), _parse_card(body)))
-                    del body, line
-                    continue
-                if event not in ("found", "lost", "ready"):
-                    message = "NFC tag monitoring failed. Check the reader and click Refresh."
-                    break
-                self._emit(event, {})
-        except (OSError, ValueError, RecursionError):
-            message = "Lost connection to the NFC monitor."
-        finally:
-            process.stdin.close()
-            process.stdout.close()
-            status = process.wait()
-        if not self._stopped.is_set():
-            if message is None:
-                message = {
-                    126: "NFC monitor authorization cancelled. Click Refresh to retry.",
-                    127: "NFC monitor authorization failed. Check your graphical polkit agent.",
-                }.get(status, "NFC monitor stopped unexpectedly. Click Refresh to retry.")
-            self._error(message)
+    monitor.reader = _Reader(sys.stdin.fileno())
+    monitor.run()
 
 
 if __name__ == "__main__":

@@ -6,15 +6,15 @@ import platform
 import queue
 import re
 import shutil
+import socket
 import subprocess
 import threading
 import tkinter as tk
 from tkinter import font as tkfont, ttk
 
-from card_view import format_card
-
 from nfc_backend import get_status, set_enabled
-from nfc_monitor import NfcTagMonitor, PkexecTagMonitor
+from nfc_launcher import PkexecTagMonitor
+from widgets import THEME, DetailIcon, NfcIcon, StatusBanner, StatusGlyph, TagStatusIcon, ToggleSwitch
 
 ASSETS_DIR = Path(__file__).resolve().parent / "assets"
 APP_ICON_PNG = ASSETS_DIR / "nfc-switch-icon.png"
@@ -22,43 +22,6 @@ APP_ICON_ICO = ASSETS_DIR / "nfc-switch-icon.ico"
 TAG_CHIME_PATH = ASSETS_DIR / "tag-chime.wav"
 DEFAULT_NFC_DEVICE = "nfc0"
 
-
-THEME = {
-    "bg": "#F3F3F3",
-    "surface": "#FFFFFF",
-    "surface_alt": "#F9F9F9",
-    "border": "#E5E5E5",
-    "border_strong": "#D6D6D6",
-    "text": "#1A1A1A",
-    "text_secondary": "#5C5C5C",
-    "text_muted": "#737373",
-    "accent": "#0067C0",
-    "accent_hover": "#005FB8",
-    "accent_soft": "#E8F2FC",
-    "accent_disabled": "#B8CBE0",
-    "toggle_off_bg": "#FBFBFB",
-    "toggle_off_border": "#666666",
-    "toggle_off_knob": "#5C5C5C",
-    "toggle_disabled_bg": "#F5F5F5",
-    "toggle_disabled_border": "#BFBFBF",
-    "toggle_disabled_knob": "#A6A6A6",
-    "ok": "#0F7B0F",
-    "ok_bg": "#DFF6DD",
-    "ok_border": "#BFE5BC",
-    "warn": "#9D5D00",
-    "warn_bg": "#FFF4CE",
-    "warn_border": "#EED894",
-    "err": "#C42B1C",
-    "err_bg": "#FDE7E9",
-    "err_border": "#F1C4C8",
-    "info_bg": "#F5F7FA",
-    "info_border": "#DCE2EA",
-    "btn_bg": "#FFFFFF",
-    "btn_hover": "#F5F5F5",
-    "btn_active": "#EAEAEA",
-    "btn_border": "#D1D1D1",
-    "focus": "#1A1A1A",
-}
 
 _PERMISSION_RE = re.compile(
     r"permission denied|access (?:is )?denied|not permitted|elevation|"
@@ -185,374 +148,37 @@ def _guidance_for_platform(system_name, permission_issue, hard_blocked):
     return header, lines
 
 
-class NfcIcon(tk.Canvas):
-    """Compact vector NFC badge drawn on a Canvas."""
+class _UiQueue(queue.SimpleQueue):
+    """Wake Tk on worker messages without calling Tk from a background thread."""
 
-    def __init__(self, parent, **kwargs):
-        super().__init__(
-            parent,
-            width=36,
-            height=36,
-            bg=THEME["surface"],
-            highlightthickness=0,
-            bd=0,
-            **kwargs,
-        )
-        self._state = "neutral"
-        self._redraw()
+    def __init__(self, root, callback):
+        super().__init__()
+        self.root = root
+        self.callback = callback
+        self.event_driven = hasattr(root.tk, "createfilehandler")
+        if self.event_driven:
+            self.reader, self.writer = socket.socketpair()
+            self.writer.setblocking(False)
+            root.tk.createfilehandler(self.reader, tk.READABLE, self._wake)
 
-    def set_state(self, state):
-        if state != self._state:
-            self._state = state
-            self._redraw()
-
-    def _redraw(self):
-        self.delete("all")
-        if self._state == "on":
-            badge_bg = THEME["accent_soft"]
-            fg = THEME["accent"]
-        elif self._state == "warn":
-            badge_bg = THEME["warn_bg"]
-            fg = THEME["warn"]
-        elif self._state == "err":
-            badge_bg = THEME["err_bg"]
-            fg = THEME["err"]
-        else:
-            badge_bg = "#F0F0F0"
-            fg = THEME["text_secondary"]
-
-        self.create_oval(2, 2, 34, 34, fill=badge_bg, outline="")
-        self.create_rectangle(9, 12, 14, 24, outline=fg, width=2)
-        self.create_arc(11, 13, 21, 23, start=-48, extent=96, style=tk.ARC, outline=fg, width=2)
-        self.create_arc(7, 9, 25, 27, start=-48, extent=96, style=tk.ARC, outline=fg, width=2)
-        self.create_arc(3, 5, 29, 31, start=-48, extent=96, style=tk.ARC, outline=fg, width=2)
-
-
-class TagStatusIcon(tk.Canvas):
-    """Compact vector NFC tag-monitor badge drawn on a Canvas."""
-
-    def __init__(self, parent, bg=THEME["info_bg"], **kwargs):
-        super().__init__(
-            parent,
-            width=32,
-            height=32,
-            bg=bg,
-            highlightthickness=0,
-            bd=0,
-            **kwargs,
-        )
-        self._state = "idle"
-        self._redraw()
-
-    def set_state(self, state, bg=None):
-        changed = state != self._state
-        self._state = state
-        if bg is not None:
-            self.configure(bg=bg)
-            changed = True
-        if changed:
-            self._redraw()
-
-    def _redraw(self):
-        self.delete("all")
-        if self._state == "found":
-            badge_bg = "#CBEEC7"
-            fg = THEME["ok"]
-        elif self._state == "watching":
-            badge_bg = THEME["accent_soft"]
-            fg = THEME["accent"]
-        elif self._state == "lost":
-            badge_bg = "#E8EEF5"
-            fg = THEME["accent"]
-        elif self._state == "error":
-            badge_bg = "#FBE4A0"
-            fg = THEME["warn"]
-        else:
-            badge_bg = "#E8ECEF"
-            fg = THEME["text_muted"]
-
-        self.create_oval(1, 1, 31, 31, fill=badge_bg, outline="")
-        self.create_rectangle(7, 10, 19, 22, outline=fg, width=2)
-        self.create_line(10, 14, 10, 18, fill=fg, width=2)
-
-        if self._state == "found":
-            self.create_arc(16, 12, 24, 20, start=-50, extent=100, style=tk.ARC, outline=fg, width=2)
-            self.create_oval(21, 5, 29, 13, fill=fg, outline=badge_bg, width=1)
-        elif self._state == "watching":
-            self.create_arc(15, 12, 23, 20, start=-50, extent=100, style=tk.ARC, outline=fg, width=2)
-            self.create_arc(13, 9, 27, 23, start=-50, extent=100, style=tk.ARC, outline=fg, width=2)
-        elif self._state == "lost":
-            self.create_oval(22, 7, 28, 13, outline=fg, width=1.5)
-            self.create_line(21, 16, 26, 16, fill=fg, width=2)
-        elif self._state == "error":
-            self.create_line(24, 10, 24, 17, fill=fg, width=2)
-            self.create_oval(23, 19, 25, 21, fill=fg, outline="")
-        else:
-            self.create_line(21, 16, 25, 16, fill=fg, width=2)
-
-
-class StatusGlyph(tk.Canvas):
-    """Small vector status glyph for banners (no emojis)."""
-
-    def __init__(self, parent, bg=THEME["info_bg"], **kwargs):
-        super().__init__(
-            parent,
-            width=20,
-            height=20,
-            bg=bg,
-            highlightthickness=0,
-            bd=0,
-            **kwargs,
-        )
-        self._kind = "info"
-        self._fg = THEME["accent"]
-        self._redraw()
-
-    def set_state(self, kind, fg, bg):
-        self._kind = kind
-        self._fg = fg
-        self.configure(bg=bg)
-        self._redraw()
-
-    def _redraw(self):
-        self.delete("all")
-        fg = self._fg
-        if self._kind == "ok":
-            self.create_oval(2, 2, 18, 18, outline=fg, width=1.6)
-            self.create_line(6, 10, 9, 13, 14, 7, fill=fg, width=1.8, capstyle=tk.ROUND, joinstyle=tk.ROUND)
-        elif self._kind == "warn":
-            self.create_polygon(10, 2, 18, 17, 2, 17, fill="", outline=fg, width=1.6, joinstyle=tk.ROUND)
-            self.create_line(10, 7, 10, 12, fill=fg, width=1.6, capstyle=tk.ROUND)
-            self.create_oval(9, 14, 11, 16, fill=fg, outline="")
-        elif self._kind == "err":
-            self.create_oval(2, 2, 18, 18, outline=fg, width=1.6)
-            self.create_line(7, 7, 13, 13, fill=fg, width=1.6, capstyle=tk.ROUND)
-            self.create_line(13, 7, 7, 13, fill=fg, width=1.6, capstyle=tk.ROUND)
-        elif self._kind == "working":
-            self.create_arc(2, 2, 18, 18, start=30, extent=270, style=tk.ARC, outline=fg, width=2)
-        else:
-            self.create_oval(2, 2, 18, 18, outline=fg, width=1.6)
-            self.create_oval(9, 5, 11, 7, fill=fg, outline="")
-            self.create_line(10, 9, 10, 14, fill=fg, width=1.6, capstyle=tk.ROUND)
-
-
-class DetailIcon(tk.Canvas):
-    """Compact 16x16 vector icon for device status rows."""
-
-    def __init__(self, parent, icon_kind, color=THEME["text_secondary"], bg=THEME["surface"], **kwargs):
-        super().__init__(
-            parent,
-            width=16,
-            height=16,
-            bg=bg,
-            highlightthickness=0,
-            bd=0,
-            **kwargs,
-        )
-        self._kind = icon_kind
-        self._color = color
-        self._redraw()
-
-    def set_color(self, color):
-        if color != self._color:
-            self._color = color
-            self._redraw()
-
-    def _redraw(self):
-        self.delete("all")
-        c = self._color
-        if self._kind == "hardware":
-            self.create_rectangle(3, 4, 11, 12, outline=c, width=1.4)
-            self.create_arc(8, 5, 14, 11, start=-50, extent=100, style=tk.ARC, outline=c, width=1.4)
-        elif self._kind == "power":
-            self.create_arc(3, 3, 13, 13, start=125, extent=290, style=tk.ARC, outline=c, width=1.4)
-            self.create_line(8, 2, 8, 8, fill=c, width=1.4, capstyle=tk.ROUND)
-        elif self._kind == "platform":
-            self.create_rectangle(2, 3, 14, 11, outline=c, width=1.4)
-            self.create_line(5, 14, 11, 14, fill=c, width=1.4, capstyle=tk.ROUND)
-            self.create_line(8, 11, 8, 14, fill=c, width=1.4)
-        elif self._kind == "clock":
-            self.create_oval(2, 2, 14, 14, outline=c, width=1.4)
-            self.create_line(8, 8, 8, 4, fill=c, width=1.4, capstyle=tk.ROUND)
-            self.create_line(8, 8, 11, 10, fill=c, width=1.4, capstyle=tk.ROUND)
-        elif self._kind == "tag":
-            self.create_rectangle(2, 4, 10, 12, outline=c, width=1.4)
-            self.create_arc(8, 5, 13, 11, start=-50, extent=100, style=tk.ARC, outline=c, width=1.4)
-            self.create_arc(6, 3, 15, 13, start=-50, extent=100, style=tk.ARC, outline=c, width=1.4)
-
-
-class ToggleSwitch(tk.Canvas):
-    """Windows 11 Settings-style pill toggle switch."""
-
-    _CANVAS_W = 52
-    _CANVAS_H = 28
-    _OX = 3
-    _OY = 3
-    _W = 46
-    _H = 22
-    _STEP_MS = 16
-    _STEPS = 7
-
-    def __init__(self, parent, command=None, bg=THEME["surface"], **kwargs):
-        super().__init__(
-            parent,
-            width=self._CANVAS_W,
-            height=self._CANVAS_H,
-            bg=bg,
-            highlightthickness=0,
-            bd=0,
-            takefocus=1,
-            cursor="hand2",
-            **kwargs,
-        )
-        self._command = command
-        self._on = False
-        self._disabled = True
-        self._hover = False
-        self._focused = False
-        self._pos = 0.0
-        self._target_pos = 0.0
-        self._anim_job = None
-
-        self.bind("<Button-1>", self._on_click)
-        self.bind("<Enter>", self._on_enter)
-        self.bind("<Leave>", self._on_leave)
-        self.bind("<FocusIn>", self._on_focus_in)
-        self.bind("<FocusOut>", self._on_focus_out)
-        self.bind("<space>", self._on_key_activate)
-        self.bind("<Return>", self._on_key_activate)
-        self._redraw()
-
-    def is_on(self):
-        return self._on
-
-    def set_state(self, on, disabled=False, animate=True):
-        on = bool(on)
-        disabled = bool(disabled)
-        changed = (on != self._on) or (disabled != self._disabled)
-        self._on = on
-        self._disabled = disabled
-        self.configure(cursor="arrow" if disabled else "hand2")
-        self._target_pos = 1.0 if on else 0.0
-
-        if not animate:
-            self._cancel_anim()
-            self._pos = self._target_pos
-            self._redraw()
-            return
-
-        if changed or abs(self._pos - self._target_pos) > 1e-3:
-            self._start_anim()
-        else:
-            self._redraw()
-
-    def _cancel_anim(self):
-        if self._anim_job is not None:
+    def put(self, item):
+        super().put(item)
+        if self.event_driven:
             try:
-                self.after_cancel(self._anim_job)
-            except tk.TclError:
+                self.writer.send(b"x")
+            except OSError:
+                # A full socket already has a pending wakeup, or Tk has closed.
                 pass
-            self._anim_job = None
 
-    def _start_anim(self):
-        self._cancel_anim()
-        self._tick_anim()
+    def _wake(self, _file, _mask):
+        self.reader.recv(4096)
+        self.callback()
 
-    def _tick_anim(self):
-        diff = self._target_pos - self._pos
-        step = 1.0 / self._STEPS
-        if abs(diff) <= step:
-            self._pos = self._target_pos
-            self._anim_job = None
-            self._redraw()
-            return
-        self._pos += step if diff > 0 else -step
-        self._redraw()
-        self._anim_job = self.after(self._STEP_MS, self._tick_anim)
-
-    def _activate(self):
-        if self._disabled or self._command is None:
-            return
-        self._command(not self._on)
-
-    def _on_click(self, _event):
-        if not self._disabled:
-            self.focus_set()
-        self._activate()
-
-    def _on_key_activate(self, _event):
-        self._activate()
-        return "break"
-
-    def _on_enter(self, _event):
-        self._hover = True
-        self._redraw()
-
-    def _on_leave(self, _event):
-        self._hover = False
-        self._redraw()
-
-    def _on_focus_in(self, _event):
-        self._focused = True
-        self._redraw()
-
-    def _on_focus_out(self, _event):
-        self._focused = False
-        self._redraw()
-
-    def _redraw(self):
-        self.delete("all")
-        ox, oy, w, h = self._OX, self._OY, self._W, self._H
-        r = h / 2
-
-        if self._focused:
-            self.create_rectangle(
-                1,
-                1,
-                self._CANVAS_W - 2,
-                self._CANVAS_H - 2,
-                outline=THEME["focus"],
-                width=1,
-            )
-
-        if self._disabled:
-            if self._on:
-                border = THEME["accent_disabled"]
-                track = THEME["accent_disabled"]
-                knob = "#FFFFFF"
-            else:
-                border = THEME["toggle_disabled_border"]
-                track = THEME["toggle_disabled_bg"]
-                knob = THEME["toggle_disabled_knob"]
-        elif self._on:
-            border = THEME["accent_hover"] if self._hover else THEME["accent"]
-            track = border
-            knob = "#FFFFFF"
-        else:
-            border = THEME["toggle_off_border"]
-            track = "#F2F2F2" if self._hover else THEME["toggle_off_bg"]
-            knob = THEME["toggle_off_knob"]
-
-        # Outer pill (border)
-        self.create_oval(ox, oy, ox + h, oy + h, fill=border, outline="")
-        self.create_oval(ox + w - h, oy, ox + w, oy + h, fill=border, outline="")
-        self.create_rectangle(ox + r, oy, ox + w - r, oy + h, fill=border, outline="")
-
-        # Inner pill (track fill inset by 1px to avoid arc seam gaps)
-        self.create_oval(ox + 1, oy + 1, ox + h - 1, oy + h - 1, fill=track, outline="")
-        self.create_oval(
-            ox + w - h + 1, oy + 1, ox + w - 1, oy + h - 1, fill=track, outline=""
-        )
-        self.create_rectangle(
-            ox + r, oy + 1, ox + w - r, oy + h - 1, fill=track, outline=""
-        )
-
-        # Thumb knob (slightly larger on hover like Windows 11 Settings)
-        travel = w - h
-        cx = ox + r + self._pos * travel
-        cy = oy + r
-        kr = 7.0 if (self._hover and not self._disabled) else 6.0
-        self.create_oval(cx - kr, cy - kr, cx + kr, cy + kr, fill=knob, outline="")
+    def close(self):
+        if self.event_driven:
+            self.root.tk.deletefilehandler(self.reader)
+            self.reader.close()
+            self.writer.close()
 
 
 class NfcSettingsApp(tk.Tk):
@@ -562,7 +188,7 @@ class NfcSettingsApp(tk.Tk):
         super().__init__()
         self._system = platform.system()
         self._family = _pick_font_family(self)
-        self._queue = queue.Queue()
+        self._queue = _UiQueue(self, self._poll_queue)
         self._busy = False
         self._closing = False
         self._poll_job = None
@@ -586,7 +212,7 @@ class NfcSettingsApp(tk.Tk):
         self._tag_time = None
         self._tag_reset_job = None
         self._tag_reset_token = 0
-        self._chime_procs = []
+        self._chime = None
 
         self.title("NFC Settings")
         self.configure(bg=THEME["bg"])
@@ -602,6 +228,7 @@ class NfcSettingsApp(tk.Tk):
         self._apply_window_icon()
         self._build_ui()
         self._render_status(animate=False)
+        self._render_tag_status()
         self.after(20, self.refresh)
 
     def _load_icon_photo(self, target_px=None):
@@ -634,7 +261,11 @@ class NfcSettingsApp(tk.Tk):
                     self.iconphoto(True, self._window_icon)
                 except tk.TclError:
                     pass
-        self._header_icon = self._load_icon_photo(target_px=48)
+        if self._window_icon is not None:
+            factor = (max(self._window_icon.width(), self._window_icon.height()) + 47) // 48
+            self._header_icon = self._window_icon.subsample(factor)
+        else:
+            self._header_icon = self._load_icon_photo(target_px=48)
 
     def _font(self, size, weight="normal"):
         return (self._family, size, weight)
@@ -653,7 +284,31 @@ class NfcSettingsApp(tk.Tk):
         outer = tk.Frame(self, bg=THEME["bg"], padx=24, pady=20)
         outer.pack(fill=tk.BOTH, expand=True)
 
-        # Header
+        self._build_header(outer)
+        self._build_toggle(outer)
+
+        tabs = self._tabs = ttk.Notebook(outer)
+        tabs.pack(fill=tk.BOTH, expand=True)
+        overview = tk.Frame(tabs, bg=THEME["bg"], pady=6)
+        self._reader_page = tk.Frame(tabs, bg=THEME["surface"], padx=16, pady=16)
+        self._scan_id = None
+        self._read_btn = None
+        tabs.add(overview, text="  Overview  ")
+        tabs.add(self._reader_page, text="  Card reader  ")
+        self._build_overview(overview)
+        self._build_help(tabs)
+        tabs.bind("<<NotebookTabChanged>>", self._tab_changed)
+        tabs.bind("<Configure>", self._on_resize)
+
+    def _tab_changed(self, _event):
+        if self._tabs.select() != str(self._reader_page):
+            self._clear_card()
+        elif self._read_btn is None:
+            self._build_reader(self._reader_page)
+        else:
+            self._render_reader()
+
+    def _build_header(self, outer):
         header = tk.Frame(outer, bg=THEME["bg"])
         header.pack(fill=tk.X, pady=(0, 14))
 
@@ -722,7 +377,7 @@ class NfcSettingsApp(tk.Tk):
             lambda _e: self._refresh_btn.configure(bg=THEME["btn_bg"]),
         )
 
-        # Primary toggle card
+    def _build_toggle(self, outer):
         toggle_card = self._make_card(outer)
         toggle_card.pack(fill=tk.X, pady=(0, 10))
 
@@ -771,18 +426,7 @@ class NfcSettingsApp(tk.Tk):
         self._toggle = ToggleSwitch(switch_col, command=self._on_toggle_requested)
         self._toggle.pack(side=tk.LEFT)
 
-        tabs = self._tabs = ttk.Notebook(outer)
-        tabs.pack(fill=tk.BOTH, expand=True)
-        settings = tk.Frame(tabs, bg=THEME["bg"], pady=6)
-        reader = tk.Frame(tabs, bg=THEME["surface"], padx=16, pady=16)
-        tabs.add(settings, text="  Overview  ")
-        tabs.add(reader, text="  Card reader  ")
-        self._build_reader(reader)
-        tabs.bind("<<NotebookTabChanged>>",
-                  lambda _event: self._clear_card() if tabs.select() != str(reader) else None)
-        outer = settings
-
-        # Device details & live status card
+    def _build_overview(self, outer):
         details_card = self._make_card(outer)
         details_card.pack(fill=tk.X, pady=(0, 10))
 
@@ -818,107 +462,12 @@ class NfcSettingsApp(tk.Tk):
             grid, 4, "tag", "Tag monitor", is_last=True
         )
 
-        # Status banner inside details card
-        self._status_banner = tk.Frame(
-            details_inner,
-            bg=THEME["info_bg"],
-            highlightthickness=1,
-            highlightbackground=THEME["info_border"],
-            bd=0,
-        )
+        self._status_banner = StatusBanner(details_inner, self._font, StatusGlyph)
         self._status_banner.pack(fill=tk.X, pady=(12, 0))
-
-        self._status_accent = tk.Frame(
-            self._status_banner, bg=THEME["accent"], width=4
-        )
-        self._status_accent.pack(side=tk.LEFT, fill=tk.Y)
-
-        banner_body = tk.Frame(
-            self._status_banner, bg=THEME["info_bg"], padx=12, pady=10
-        )
-        banner_body.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-        self._banner_body = banner_body
-
-        self._status_glyph = StatusGlyph(banner_body, bg=THEME["info_bg"])
-        self._status_glyph.pack(side=tk.LEFT, padx=(0, 10))
-
-        status_text_col = tk.Frame(banner_body, bg=THEME["info_bg"])
-        status_text_col.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-        self._status_text_col = status_text_col
-
-        self._status_title = tk.Label(
-            status_text_col,
-            text="Status",
-            font=self._font(9, "bold"),
-            fg=THEME["text"],
-            bg=THEME["info_bg"],
-            anchor="w",
-        )
-        self._status_title.pack(fill=tk.X)
-
-        self._status_message = tk.Label(
-            status_text_col,
-            text="Checking NFC hardware status...",
-            font=self._font(9),
-            fg=THEME["text_secondary"],
-            bg=THEME["info_bg"],
-            anchor="w",
-            justify=tk.LEFT,
-            wraplength=440,
-        )
-        self._status_message.pack(fill=tk.X, pady=(2, 0))
-
-        # Tag-monitor status banner inside details card
-        self._tag_banner = tk.Frame(
-            details_inner,
-            bg=THEME["info_bg"],
-            highlightthickness=1,
-            highlightbackground=THEME["info_border"],
-            bd=0,
-        )
+        self._tag_banner = StatusBanner(details_inner, self._font, TagStatusIcon)
         self._tag_banner.pack(fill=tk.X, pady=(8, 0))
 
-        self._tag_accent = tk.Frame(
-            self._tag_banner, bg=THEME["border_strong"], width=4
-        )
-        self._tag_accent.pack(side=tk.LEFT, fill=tk.Y)
-
-        tag_banner_body = tk.Frame(
-            self._tag_banner, bg=THEME["info_bg"], padx=12, pady=9
-        )
-        tag_banner_body.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-        self._tag_banner_body = tag_banner_body
-
-        self._tag_status_icon = TagStatusIcon(tag_banner_body, bg=THEME["info_bg"])
-        self._tag_status_icon.pack(side=tk.LEFT, padx=(0, 10))
-
-        tag_text_col = tk.Frame(tag_banner_body, bg=THEME["info_bg"])
-        tag_text_col.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-        self._tag_text_col = tag_text_col
-
-        self._tag_status_title = tk.Label(
-            tag_text_col,
-            text="Tag monitor inactive",
-            font=self._font(9, "bold"),
-            fg=THEME["text"],
-            bg=THEME["info_bg"],
-            anchor="w",
-        )
-        self._tag_status_title.pack(fill=tk.X)
-
-        self._tag_status_message = tk.Label(
-            tag_text_col,
-            text="Turn NFC on to listen for tag found and lost events.",
-            font=self._font(9),
-            fg=THEME["text_secondary"],
-            bg=THEME["info_bg"],
-            anchor="w",
-            justify=tk.LEFT,
-            wraplength=440,
-        )
-        self._tag_status_message.pack(fill=tk.X, pady=(2, 0))
-
-        # Permission guidance card
+    def _build_help(self, tabs):
         self._guidance_card = self._make_card(tabs)
         tabs.add(self._guidance_card, text="  Help  ")
 
@@ -962,15 +511,13 @@ class NfcSettingsApp(tk.Tk):
         self._guidance_body.pack(fill=tk.BOTH, expand=True)
 
         self._wrappable_labels = (
-            self._status_message,
-            self._tag_status_message,
+            self._status_banner.message,
+            self._tag_banner.message,
             self._guidance_header,
             self._guidance_body,
         )
-        outer.bind("<Configure>", self._on_resize)
 
     def _build_reader(self, page):
-        self._scan_id = None
         self._scan_timer = None
         self._scan_note = ""
         controls = tk.Frame(page, bg=THEME["surface"])
@@ -999,6 +546,8 @@ class NfcSettingsApp(tk.Tk):
         self._render_reader()
 
     def _render_reader(self):
+        if self._read_btn is None:
+            return
         ready = False
         if self._system != "Linux":
             note = "Card reading requires a Linux NFC reader."
@@ -1018,6 +567,8 @@ class NfcSettingsApp(tk.Tk):
                                  state="normal" if ready else "disabled")
 
     def _clear_card(self):
+        if self._read_btn is None:
+            return
         if self._scan_id and self._monitor:
             self._monitor.scan(False)
         if self._scan_timer:
@@ -1048,6 +599,8 @@ class NfcSettingsApp(tk.Tk):
         self._render_reader()
 
     def _show_card(self, monitor_id, token, card):
+        from card_view import format_card
+
         if monitor_id != self._monitor_id or token != self._scan_id or self._closing:
             return
         self.after_cancel(self._scan_timer)
@@ -1094,9 +647,9 @@ class NfcSettingsApp(tk.Tk):
         if busy:
             self._toggle.set_state(self._status["enabled"], disabled=True, animate=False)
             if message:
-                self._status_title.configure(text="Working")
-                self._status_message.configure(text=message)
-                self._set_banner_palette(
+                self._status_banner.title.configure(text="Working")
+                self._status_banner.message.configure(text=message)
+                self._status_banner.palette(
                     THEME["info_bg"],
                     THEME["info_border"],
                     THEME["accent"],
@@ -1104,64 +657,20 @@ class NfcSettingsApp(tk.Tk):
                     glyph_kind="working",
                 )
 
-    def _set_banner_palette(self, bg, border, accent, title_fg, glyph_kind="info"):
-        self._status_banner.configure(bg=bg, highlightbackground=border, highlightcolor=border)
-        self._status_accent.configure(bg=accent)
-        self._banner_body.configure(bg=bg)
-        self._status_text_col.configure(bg=bg)
-        self._status_title.configure(bg=bg, fg=title_fg)
-        self._status_message.configure(bg=bg)
-        self._status_glyph.set_state(glyph_kind, accent, bg)
-
-    def _set_tag_banner_palette(self, bg, border, accent, title_fg, icon_state):
-        self._tag_banner.configure(bg=bg, highlightbackground=border, highlightcolor=border)
-        self._tag_accent.configure(bg=accent)
-        self._tag_banner_body.configure(bg=bg)
-        self._tag_text_col.configure(bg=bg)
-        self._tag_status_title.configure(bg=bg, fg=title_fg)
-        self._tag_status_message.configure(bg=bg)
-        self._tag_status_icon.set_state(icon_state, bg=bg)
-
-    def _prune_chime_processes(self):
-        alive = []
-        for proc in self._chime_procs:
-            try:
-                if proc.poll() is None:
-                    alive.append(proc)
-            except Exception:
-                pass
-        self._chime_procs = alive
-
     def _play_tag_chime(self):
-        if not TAG_CHIME_PATH.is_file():
+        if self._chime is not None and self._chime.poll() is None:
             return
-        if (self._system or "").lower() == "windows":
-            try:
-                import winsound
-
-                winsound.PlaySound(
-                    str(TAG_CHIME_PATH),
-                    winsound.SND_FILENAME | winsound.SND_ASYNC | winsound.SND_NODEFAULT,
-                )
-            except Exception:
-                pass
+        argv = chime_player_command(self._system, TAG_CHIME_PATH)
+        if not argv or not TAG_CHIME_PATH.is_file():
             return
-
-        argv = chime_player_command(self._system, str(TAG_CHIME_PATH))
-        if not argv:
-            return
-        self._prune_chime_processes()
         try:
-            proc = subprocess.Popen(
-                argv,
-                shell=False,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-            self._chime_procs.append(proc)
-        except Exception:
-            pass
+            self._chime = subprocess.Popen(
+                argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL)
+        except OSError:
+            return
+        # Reap the player once it exits, without polling it on the UI thread.
+        threading.Thread(target=self._chime.wait, daemon=True).start()
 
     def _cancel_tag_status_reset(self):
         self._tag_reset_token = getattr(self, "_tag_reset_token", 0) + 1
@@ -1188,6 +697,10 @@ class NfcSettingsApp(tk.Tk):
     def _start_tag_monitor(self):
         if self._closing or self._monitor is not None or self._monitor_failed:
             return
+        if self._system != "Linux":
+            self._tag_state = "error"
+            self._monitor_error = "Tag monitoring requires Linux."
+            return
         self._monitor_id += 1
         monitor_id = self._monitor_id
 
@@ -1207,8 +720,7 @@ class NfcSettingsApp(tk.Tk):
             )
 
         try:
-            monitor_type = PkexecTagMonitor if self._system == "Linux" else NfcTagMonitor
-            monitor = monitor_type(
+            monitor = PkexecTagMonitor(
                 on_event, on_error=on_error, device_name=self._monitor_device
             )
             monitor.start()
@@ -1218,14 +730,12 @@ class NfcSettingsApp(tk.Tk):
             self._monitor_error = str(exc) or exc.__class__.__name__
             self._tag_state = "error"
             self._tag_time = None
-            self._render_tag_status()
             return
 
         self._monitor = monitor
         self._monitor_error = ""
         self._tag_state = "starting"
         self._tag_time = None
-        self._render_tag_status()
         self._ensure_queue_polling()
 
     def _sync_tag_monitor(self):
@@ -1301,21 +811,21 @@ class NfcSettingsApp(tk.Tk):
             detail = self._monitor_error or "Tag monitoring is unavailable."
             self._tag_row_icon.set_color(THEME["warn"])
             self._tag_monitor_value.configure(text="Unavailable", fg=THEME["warn"])
-            self._tag_status_title.configure(text="Tag monitor unavailable")
-            self._tag_status_message.configure(
+            self._tag_banner.title.configure(text="Tag monitor unavailable")
+            self._tag_banner.message.configure(
                 text=f"{detail} Radio toggle remains usable."
             )
-            self._set_tag_banner_palette(
+            self._tag_banner.palette(
                 THEME["warn_bg"], THEME["warn_border"], THEME["warn"], THEME["warn"], "error"
             )
         elif not (available and enabled):
             self._tag_row_icon.set_color(THEME["text_muted"])
             self._tag_monitor_value.configure(text="Stopped", fg=THEME["text_muted"])
-            self._tag_status_title.configure(text="Tag monitor inactive")
-            self._tag_status_message.configure(
+            self._tag_banner.title.configure(text="Tag monitor inactive")
+            self._tag_banner.message.configure(
                 text="Turn NFC on to listen for tag found and lost events."
             )
-            self._set_tag_banner_palette(
+            self._tag_banner.palette(
                 THEME["info_bg"],
                 THEME["info_border"],
                 THEME["border_strong"],
@@ -1325,35 +835,36 @@ class NfcSettingsApp(tk.Tk):
         elif self._tag_state in ("starting", "idle"):
             self._tag_row_icon.set_color(THEME["accent"])
             self._tag_monitor_value.configure(text="Starting…", fg=THEME["accent"])
-            self._tag_status_title.configure(text="Starting NFC monitor")
-            self._tag_status_message.configure(text="Waiting for reader setup and authorization.")
-            self._set_tag_banner_palette(THEME["info_bg"], THEME["info_border"],
+            self._tag_banner.title.configure(text="Starting NFC monitor")
+            self._tag_banner.message.configure(text="Waiting for reader setup and authorization.")
+            self._tag_banner.palette(THEME["info_bg"], THEME["info_border"],
                                          THEME["accent"], THEME["text"], "idle")
         elif self._tag_state == "found":
             stamp = f" ({self._tag_time})" if self._tag_time else ""
             at_stamp = f" at {self._tag_time}" if self._tag_time else ""
             self._tag_row_icon.set_color(THEME["ok"])
             self._tag_monitor_value.configure(text=f"Tag found{stamp}", fg=THEME["ok"])
-            self._tag_status_title.configure(text="Tag found")
-            self._tag_status_message.configure(
+            self._tag_banner.title.configure(text="Tag found")
+            self._tag_banner.message.configure(
                 text=f"An NFC tag was detected on {self._monitor_device}{at_stamp}."
             )
-            self._set_tag_banner_palette(
+            self._tag_banner.palette(
                 THEME["ok_bg"], THEME["ok_border"], THEME["ok"], THEME["ok"], "found"
             )
         else:
             self._tag_row_icon.set_color(THEME["accent"])
             self._tag_monitor_value.configure(text="Listening", fg=THEME["accent"])
-            self._tag_status_title.configure(text="Monitoring NFC tags")
-            self._tag_status_message.configure(
+            self._tag_banner.title.configure(text="Monitoring NFC tags")
+            self._tag_banner.message.configure(
                 text=f"Listening for tag presence on {self._monitor_device}."
             )
-            self._set_tag_banner_palette(
+            self._tag_banner.palette(
                 THEME["info_bg"], THEME["info_border"], THEME["accent"], THEME["text"], "watching"
             )
 
     def _ensure_queue_polling(self):
-        if self._closing or self._poll_job is not None:
+        # Windows Tk has no file handlers. Only poll while a worker is active.
+        if self._queue.event_driven or self._closing or self._poll_job is not None:
             return
         self._poll_job = self.after(50, self._poll_queue)
 
@@ -1407,7 +918,6 @@ class NfcSettingsApp(tk.Tk):
         if self._closing:
             return
 
-        self._prune_chime_processes()
         while True:
             try:
                 item = self._queue.get_nowait()
@@ -1511,35 +1021,33 @@ class NfcSettingsApp(tk.Tk):
         # Status banner
         if self._last_error or permission_issue:
             self._nfc_icon.set_state("err")
-            self._status_title.configure(
+            self._status_banner.title.configure(
                 text="Permission required" if permission_issue else "Could not update NFC"
             )
-            self._status_message.configure(text=display_msg)
-            self._set_banner_palette(
+            self._status_banner.message.configure(text=display_msg)
+            self._status_banner.palette(
                 THEME["err_bg"], THEME["err_border"], THEME["err"], THEME["err"], glyph_kind="err"
             )
         elif not available or hard_blocked:
-            self._status_title.configure(
+            self._status_banner.title.configure(
                 text="Hardware switch active" if hard_blocked else "NFC unavailable"
             )
-            self._status_message.configure(text=display_msg)
-            self._set_banner_palette(
+            self._status_banner.message.configure(text=display_msg)
+            self._status_banner.palette(
                 THEME["warn_bg"], THEME["warn_border"], THEME["warn"], THEME["warn"], glyph_kind="warn"
             )
         elif enabled:
-            self._status_title.configure(text="NFC is on")
-            self._status_message.configure(text=display_msg)
-            self._set_banner_palette(
+            self._status_banner.title.configure(text="NFC is on")
+            self._status_banner.message.configure(text=display_msg)
+            self._status_banner.palette(
                 THEME["ok_bg"], THEME["ok_border"], THEME["ok"], THEME["ok"], glyph_kind="ok"
             )
         else:
-            self._status_title.configure(text="NFC is off")
-            self._status_message.configure(text=display_msg)
-            self._set_banner_palette(
+            self._status_banner.title.configure(text="NFC is off")
+            self._status_banner.message.configure(text=display_msg)
+            self._status_banner.palette(
                 THEME["info_bg"], THEME["info_border"], THEME["accent"], THEME["text"], glyph_kind="info"
             )
-
-        self._render_tag_status()
 
         # Permission guidance card
         header, lines = _guidance_for_platform(system_name, permission_issue, hard_blocked)
@@ -1568,6 +1076,7 @@ class NfcSettingsApp(tk.Tk):
             except tk.TclError:
                 pass
             self._poll_job = None
+        self._queue.close()
         self._toggle._cancel_anim()
         self.destroy()
 

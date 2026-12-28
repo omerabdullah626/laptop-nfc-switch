@@ -1,0 +1,139 @@
+"""Unprivileged Linux monitor launcher and event stream validation."""
+
+from contextlib import contextmanager
+import hashlib
+import os
+from pathlib import Path
+import subprocess
+import threading
+
+from nfc_monitor import _EVENTS, _parse_card
+
+
+_SOURCE = Path(__file__).resolve().with_name("nfc_monitor.py")
+_PKEXEC = ["/usr/bin/pkexec", "--disable-internal-agent"]
+
+
+@contextmanager
+def _sealed_helper(source):
+    """Freeze the verified bytes before opening the authorization dialog."""
+    import fcntl
+
+    if not hasattr(os, "memfd_create") or not hasattr(os, "MFD_ALLOW_SEALING"):
+        raise OSError("Sealed helper source unavailable")
+    with os.fdopen(os.memfd_create("nfc_monitor.py", os.MFD_ALLOW_SEALING), "w+b") as snapshot:
+        snapshot.write(source)
+        snapshot.seek(0)
+        # linux/fcntl.h values for Python builds missing the seal constants.
+        add_seals = getattr(fcntl, "F_ADD_SEALS", 1024 + 9)
+        # F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL
+        fcntl.fcntl(snapshot, add_seals, 0x0f)
+        if snapshot.read() != source:
+            raise OSError("NFC helper snapshot verification failed")
+        snapshot.seek(0)
+        yield snapshot
+
+
+class PkexecTagMonitor:
+    """Launch the sealed monitor with a single polkit authorization."""
+
+    def __init__(self, on_event, on_error, device_name="nfc0"):
+        if device_name != "nfc0":
+            raise ValueError("The polling helper only supports nfc0.")
+        self._emit = on_event
+        self._error = on_error
+        self._stopped = threading.Event()
+        self._thread = None
+        self._sequence = 0
+        self._process = None
+        self._lock = threading.Lock()
+
+    def start(self):
+        if self._thread is not None:
+            return
+        self._thread = threading.Thread(target=self._run, name="NFC helper", daemon=True)
+        self._thread.start()
+
+    def stop(self):
+        with self._lock:
+            self._stopped.set()
+            if self._process is not None:
+                self._process.stdin.close()
+        if self._thread is not None and self._thread is not threading.current_thread():
+            # Polkit may still be awaiting a decision. Leave the worker to reap it.
+            self._thread.join(timeout=0.5)
+
+    def _run(self):
+        try:
+            message = self._authorize()
+        except (OSError, UnicodeError, ImportError):
+            message = "Cannot verify or launch NFC helper. Check file permissions and pkexec."
+        if message and not self._stopped.is_set():
+            self._error(message)
+
+    def restart_poll(self):
+        return self._control(b"F")
+
+    def scan(self, active):
+        return self._control(b"R" if active else b"C")
+
+    def _control(self, command):
+        with self._lock:
+            if self._stopped.is_set() or self._process is None:
+                return None
+            try:
+                os.write(self._process.stdin.fileno(), command)
+            except (ValueError, OSError):
+                return None
+            if command == b"F":
+                return True
+            self._sequence += 1
+            return self._sequence
+
+    def _authorize(self):
+        source = _SOURCE.read_bytes()
+        digest = hashlib.sha256(source).hexdigest()
+        if digest != _SOURCE.with_suffix(".sha256").read_text(encoding="ascii").strip():
+            return "NFC helper differs from the reviewed version. Check your installation."
+        # pkexec closes descriptors above 2. Keep stdin/stdout for the control
+        # and event pipes. The previously discarded stderr slot holds the sealed
+        # script, so diagnostics cannot modify it. No checkout path runs as root.
+        command = [*_PKEXEC, "/usr/bin/python3", "-I", "-S", "/proc/self/fd/2", "--monitor"]
+        with _sealed_helper(source) as snapshot, self._lock:
+            if self._stopped.is_set():
+                return
+            self._process = subprocess.Popen(
+                command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=snapshot)
+        self._read()
+
+    def _read(self):
+        process = self._process
+        message = None
+        try:
+            while not self._stopped.is_set():
+                line = process.stdout.readline(4096)
+                if not line or self._stopped.is_set():
+                    break
+                event = _EVENTS.get(line)
+                if line[:1].isdigit() and line.endswith(b"\n"):
+                    token, _, body = line.partition(b" ")
+                    self._emit("card", (int(token), _parse_card(body)))
+                    del body, line
+                    continue
+                if event not in ("found", "lost", "ready"):
+                    message = "NFC tag monitoring failed. Check the reader and click Refresh."
+                    break
+                self._emit(event, {})
+        except (OSError, ValueError, RecursionError):
+            message = "Lost connection to the NFC monitor."
+        finally:
+            process.stdin.close()
+            process.stdout.close()
+            status = process.wait()
+        if not self._stopped.is_set():
+            if message is None:
+                message = {
+                    126: "NFC monitor authorization cancelled. Click Refresh to retry.",
+                    127: "NFC monitor authorization failed. Check your graphical polkit agent.",
+                }.get(status, "NFC monitor stopped unexpectedly. Click Refresh to retry.")
+            self._error(message)

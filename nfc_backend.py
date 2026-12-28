@@ -88,7 +88,7 @@ def _linux_device():
 _QUERY = """
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
-$devices = @(Get-CimInstance -ClassName Win32_PnPEntity -Filter "Present = TRUE" |
+$devices = @(Get-CimInstance -ClassName Win32_PnPEntity -Filter "Present = TRUE AND PNPClass = 'Proximity'" |
     Select-Object PNPClass, Name, PNPDeviceID, ConfigManagerErrorCode)
 ConvertTo-Json -InputObject $devices -Compress
 """

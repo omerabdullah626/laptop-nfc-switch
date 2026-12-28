@@ -79,25 +79,33 @@ class ReaderTests(unittest.TestCase):
         window._system = "Linux"
         window._status.update(available=True, enabled=True)
         window._sync_tag_monitor()
+        self.assertIsNone(window._read_btn)
         window._tabs.select(1)
         window.update()
         self.assertEqual(str(window._read_btn["state"]), "disabled")
+        def drain_events():
+            if window._queue.event_driven:
+                window.update()
+                self.assertIsNone(window._poll_job)
+            else:
+                window.after_cancel(window._poll_job)
+                window._poll_queue()
+
         emit = monitor.call_args.args[0]
-        emit("ready")
-        window.after_cancel(window._poll_job)
-        window._poll_queue()
+        worker = threading.Thread(target=emit, args=("ready",))
+        worker.start()
+        worker.join()
+        drain_events()
         monitor.return_value.scan.side_effect = [1, 2, 3]
         window._read_btn.invoke()
         window._read_btn.invoke()
         window._read_btn.invoke()
         card = dict(protocol=2, data="", uid="aabb", status="metadata")
         emit("card", (1, card))
-        window.after_cancel(window._poll_job)
-        window._poll_queue()
+        drain_events()
         self.assertEqual(window._output.get("1.0", "end-1c"), "")
         emit("card", (3, card))
-        window.after_cancel(window._poll_job)
-        window._poll_queue()
+        drain_events()
         self.assertIn("AA BB", window._output.get("1.0", "end"))
         window._tabs.select(0)
         window.update()
