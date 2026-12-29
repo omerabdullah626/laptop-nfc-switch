@@ -1,0 +1,7 @@
+#!/usr/bin/python3
+"""Desktop entry point with an application-specific executable name."""
+
+from app import main
+
+if __name__ == "__main__":
+    main()

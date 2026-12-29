@@ -1,5 +1,8 @@
 """Card fixtures and a Tk smoke test. No live reader or authorization needed."""
 import json
+import os
+from pathlib import Path
+import runpy
 import threading
 import tkinter as tk
 import unittest
@@ -15,6 +18,20 @@ def read(protocol, *responses, **attrs):
     raw.recv.side_effect = [b"\x00" + packet for packet in responses]
     result = _read_card(raw, protocol, attrs, threading.Event())
     return result, [call.args[0] for call in raw.sendall.call_args_list]
+
+
+class DesktopLauncherTests(unittest.TestCase):
+    @patch("app.main")
+    def test_dedicated_executable(self, main):
+        root = app.ASSETS_DIR.parent
+        entry = root / "laptop-nfc-switch.desktop"
+        fields = dict(line.split("=", 1) for line in entry.read_text().splitlines() if "=" in line)
+        self.assertEqual(fields["TryExec"], fields["Exec"])
+        self.assertEqual(Path(fields["Exec"]).name, entry.stem)
+        script = root / entry.stem
+        self.assertTrue(os.access(script, os.X_OK))
+        runpy.run_path(str(script), run_name="__main__")
+        main.assert_called_once_with()
 
 
 class ReaderTests(unittest.TestCase):

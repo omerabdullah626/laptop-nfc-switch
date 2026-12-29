@@ -24,7 +24,7 @@ From the project directory, run as your normal user.
 python3 app.py
 ```
 
-The included [desktop launcher](laptop-nfc-switch.desktop) points at the original laptop’s checkout. If you move the project, update its `Exec` and `Icon` paths before using it.
+The included [desktop launcher](laptop-nfc-switch.desktop) points at the original laptop’s checkout. If you move the project, update its `Exec`, `TryExec` and `Icon` paths before using it. Keep both executable fields pointed at the [laptop-nfc-switch entry point](laptop-nfc-switch). A generic Python executable can cause process monitors to group unrelated Python programs under Laptop NFC Switch.
 
 ### Windows 11
 
